@@ -58,6 +58,9 @@ impl ProtocolHandler for PigeonsProtocol {
             debug!("pigeon from {endpoint_id}: stream ended with error: {err}");
         }
         info!("pigeon from {endpoint_id} returned home");
+        // Closes the socket, so sshd sees the end of the session now rather
+        // than when the client closes the connection.
+        drop((local_read, local_write));
 
         // The client closes the connection once it has read everything.
         // Returning earlier drops the connection, which closes it and discards
@@ -144,6 +147,29 @@ mod tests {
         let received = within_timeout(recv.read_to_end(REPLY.len() + 1)).await;
 
         assert_eq!(received.unwrap(), REPLY);
+        shut_down(conn, client, roost).await;
+    }
+
+    /// Checks that sshd sees the end of the session while the client keeps its connection.
+    ///
+    /// The roost used to hold the sshd socket until the client closed the
+    /// connection, so sshd waited for a client that had already given up.
+    #[tokio::test]
+    async fn roost_closes_the_sshd_socket_when_the_session_ends() {
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let ssh_port = spawn_fake_sshd(|mut socket| async move {
+            // Ends with an error or at the end of the stream, once the roost
+            // closes the socket.
+            socket.read_to_end(&mut Vec::new()).await.ok();
+            closed_tx.send(()).unwrap();
+        })
+        .await;
+        let (roost, client) = start_roost_and_client(ssh_port).await;
+        let (conn, mut send, _recv) = open_session(&client, &roost).await;
+
+        send.reset(0u32.into()).unwrap();
+
+        within_timeout(closed_rx).await.unwrap();
         shut_down(conn, client, roost).await;
     }
 
