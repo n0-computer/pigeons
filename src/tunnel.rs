@@ -1,5 +1,5 @@
 use std::{
-    env, panic,
+    env, future, panic,
     path::PathBuf,
     str::{self, FromStr},
 };
@@ -181,7 +181,13 @@ impl Tunnel {
             .connect(remote, PigeonsProtocol::ALPN)
             .await?;
         tracing::debug!("fly_stdio: connected, bridging stdin/stdout");
-        fly_session(&conn, &mut io::stdin(), &mut io::stdout()).await
+        fly_session(
+            &conn,
+            &mut io::stdin(),
+            &mut io::stdout(),
+            HalfClose::Unsupported,
+        )
+        .await
     }
 
     pub async fn close(&self) -> Result<()> {
@@ -245,7 +251,7 @@ async fn bridge_connection(
     let conn = endpoint.connect(remote_id, PigeonsProtocol::ALPN).await?;
     tracing::debug!("bridge_connection: connected, bridging the TCP stream");
     let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
-    fly_session(&conn, &mut tcp_read, &mut tcp_write).await
+    fly_session(&conn, &mut tcp_read, &mut tcp_write, HalfClose::Supported).await
 }
 
 /// Runs one ssh session from a local byte stream to the roost over `conn`.
@@ -258,13 +264,21 @@ pub(crate) async fn fly_session<R, W>(
     conn: &Connection,
     local_read: &mut R,
     local_write: &mut W,
+    half_close: HalfClose,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let (mut iroh_send, mut iroh_recv) = conn.open_bi().await?;
-    let result = bridge_streams(local_read, local_write, &mut iroh_send, &mut iroh_recv).await;
+    let result = bridge_streams(
+        local_read,
+        local_write,
+        &mut iroh_send,
+        &mut iroh_recv,
+        half_close,
+    )
+    .await;
     // After a reset there is nothing left to deliver. Also, noq does not wake
     // `stopped()` when the peer acknowledges a reset, so the wait would hang.
     if result.is_ok()
@@ -276,12 +290,30 @@ where
     Ok(result?)
 }
 
+/// Whether the local side of a tunnel can end one direction and keep the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HalfClose {
+    /// The local writer can be shut down on its own, as a TCP socket can.
+    Supported,
+    /// The local writer ends only when the process exits, as standard output does.
+    ///
+    /// The session then ends as soon as the peer has finished sending. The
+    /// local side would never learn otherwise that the peer is done, and would
+    /// wait for it forever.
+    Unsupported,
+}
+
 /// Copies data between a local byte stream and an iroh stream pair.
 ///
-/// Returns when either direction reaches end of stream or fails. On a clean
-/// end, `iroh_send` is finished so the peer reads all data and then a clean end
-/// of stream. On failure, `iroh_send` is reset so the peer sees an error rather
-/// than a stream that looks complete but is truncated.
+/// Each direction ends on its own, and the bridge returns once both have
+/// ended. When the local reader ends, `iroh_send` is finished, and when the
+/// peer finishes, `local_write` is shut down, while the other direction keeps
+/// copying. With [`HalfClose::Unsupported`], the bridge returns as soon as the
+/// peer has finished, and finishes `iroh_send` if it is still open.
+///
+/// If a direction fails, the bridge returns the error at once, and resets
+/// `iroh_send` unless it is already finished. The peer then sees an error
+/// rather than a stream that looks complete but is truncated.
 ///
 /// The caller must keep the connection open until the peer has the data.
 /// Dropping it closes the connection and discards data still in flight.
@@ -290,22 +322,43 @@ pub(crate) async fn bridge_streams<R, W>(
     local_write: &mut W,
     iroh_send: &mut SendStream,
     iroh_recv: &mut RecvStream,
+    half_close: HalfClose,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let result = tokio::select! {
-        result = copy_flush(local_read, iroh_send) => result,
-        result = copy_flush(iroh_recv, local_write) => result,
+    let mut upload_finished = false;
+    let result = {
+        let upload = async {
+            copy_flush(local_read, iroh_send).await?;
+            iroh_send.finish().map_err(io::Error::other)?;
+            upload_finished = true;
+            io::Result::Ok(())
+        };
+        let download = async {
+            copy_flush(iroh_recv, local_write).await?;
+            local_write.shutdown().await
+        };
+        match half_close {
+            HalfClose::Supported => tokio::try_join!(upload, download).map(|_| ()),
+            HalfClose::Unsupported => tokio::select! {
+                result = async {
+                    upload.await?;
+                    future::pending().await
+                } => result,
+                result = download => result,
+            },
+        }
     };
-    // Both calls fail only if the stream was already finished or reset, which
-    // is harmless here.
+    // Both calls fail only if the stream was already reset, which is harmless
+    // here.
     match result {
-        Ok(_) => iroh_send.finish().ok(),
-        Err(_) => iroh_send.reset(0u32.into()).ok(),
+        Ok(()) if !upload_finished => iroh_send.finish().ok(),
+        Err(_) if !upload_finished => iroh_send.reset(0u32.into()).ok(),
+        _ => None,
     };
-    result.map(|_| ())
+    result
 }
 
 /// Size of the buffer for each copy direction of a tunnel.

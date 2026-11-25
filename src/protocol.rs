@@ -5,7 +5,7 @@ use iroh::{
 use tokio::net::TcpStream;
 use tracing::{debug, error, info};
 
-use crate::tunnel::bridge_streams;
+use crate::tunnel::{HalfClose, bridge_streams};
 
 #[derive(Debug)]
 pub(crate) struct PigeonsProtocol {
@@ -51,6 +51,7 @@ impl ProtocolHandler for PigeonsProtocol {
             &mut local_write,
             &mut iroh_send,
             &mut iroh_recv,
+            HalfClose::Supported,
         )
         .await
         {
@@ -80,6 +81,7 @@ mod tests {
     use tokio::{
         io::{self, AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
+        sync::oneshot,
         time::sleep,
     };
 
@@ -87,6 +89,8 @@ mod tests {
     use crate::tunnel::fly_session;
 
     const BANNER: &[u8] = b"SSH-2.0-test\r\n";
+    const REQUEST: &[u8] = b"request";
+    const REPLY: &[u8] = b"reply";
 
     /// How long a test waits for a session to end before it fails.
     const SESSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -115,6 +119,31 @@ mod tests {
         let received = recv.read_to_end(PAYLOAD_LEN + 1).await.unwrap();
         assert_eq!(received.len(), PAYLOAD_LEN);
 
+        shut_down(conn, client, roost).await;
+    }
+
+    /// Checks that the roost delivers sshd's reply after the client finished sending.
+    ///
+    /// The roost used to stop copying sshd's reply as soon as the client
+    /// finished its stream, and then finished its own stream. The client saw a
+    /// clean end without the reply. sshd also never saw the end of the request.
+    #[tokio::test]
+    async fn roost_delivers_the_reply_after_the_client_finished_sending() {
+        let ssh_port = spawn_fake_sshd(|mut socket| async move {
+            let mut request = Vec::new();
+            socket.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, [BANNER, REQUEST].concat());
+            socket.write_all(REPLY).await.unwrap();
+        })
+        .await;
+        let (roost, client) = start_roost_and_client(ssh_port).await;
+        let (conn, mut send, mut recv) = open_session(&client, &roost).await;
+
+        send.write_all(REQUEST).await.unwrap();
+        send.finish().unwrap();
+        let received = within_timeout(recv.read_to_end(REPLY.len() + 1)).await;
+
+        assert_eq!(received.unwrap(), REPLY);
         shut_down(conn, client, roost).await;
     }
 
@@ -151,18 +180,24 @@ mod tests {
         ssh_client.write_all(BANNER).await.unwrap();
         let (mut local_read, mut local_write) = io::split(local);
 
-        let result = within_timeout(fly_session(&conn, &mut local_read, &mut local_write)).await;
+        let result = within_timeout(fly_session(
+            &conn,
+            &mut local_read,
+            &mut local_write,
+            HalfClose::Supported,
+        ))
+        .await;
 
         assert!(result.is_err(), "a reset looked like a clean end");
         shut_down(conn, client, roost).await;
     }
 
-    /// Checks that a session ends when sshd closes while the client still uploads.
+    /// Checks that a stdio session ends when sshd closes while the client still uploads.
     ///
-    /// The client waits until the roost has acknowledged all its data, but the
-    /// roost no longer reads it. This works because noq accepts only as much data
-    /// as the roost's flow control allows, and the roost acknowledges that data
-    /// without reading it.
+    /// Standard output cannot signal the end of sshd's data on its own, so the
+    /// session has to end for ssh to notice. The client waits until the roost
+    /// has acknowledged all its data. This works because noq accepts only as
+    /// much data as the roost's flow control allows.
     #[tokio::test]
     async fn fly_session_ends_when_sshd_closes_during_an_upload() {
         let ssh_port = spawn_fake_sshd(|mut socket| async move {
@@ -179,10 +214,101 @@ mod tests {
         let mut local_read = BANNER.chain(io::repeat(0));
         let mut local_write = io::sink();
 
-        within_timeout(fly_session(&conn, &mut local_read, &mut local_write))
+        within_timeout(fly_session(
+            &conn,
+            &mut local_read,
+            &mut local_write,
+            HalfClose::Unsupported,
+        ))
+        .await
+        .unwrap();
+
+        shut_down(conn, client, roost).await;
+    }
+
+    /// Checks that a TCP session delivers the reply after the local client finished sending.
+    ///
+    /// The client used to stop copying the reply as soon as the local client
+    /// finished, so the reply never arrived.
+    #[tokio::test]
+    async fn fly_session_delivers_the_reply_after_the_local_client_finished() {
+        let ssh_port = spawn_fake_sshd(|mut socket| async move {
+            let mut request = Vec::new();
+            socket.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, [BANNER, REQUEST].concat());
+            socket.write_all(REPLY).await.unwrap();
+        })
+        .await;
+        let (roost, client) = start_roost_and_client(ssh_port).await;
+        let conn = connect(&client, &roost).await;
+        let (local, mut ssh_client) = io::duplex(64 * 1024);
+        ssh_client
+            .write_all(&[BANNER, REQUEST].concat())
             .await
             .unwrap();
+        ssh_client.shutdown().await.unwrap();
+        let (mut local_read, mut local_write) = io::split(local);
 
+        within_timeout(fly_session(
+            &conn,
+            &mut local_read,
+            &mut local_write,
+            HalfClose::Supported,
+        ))
+        .await
+        .unwrap();
+
+        let mut reply = Vec::new();
+        within_timeout(ssh_client.read_to_end(&mut reply))
+            .await
+            .unwrap();
+        assert_eq!(reply, REPLY);
+        shut_down(conn, client, roost).await;
+    }
+
+    /// Checks that a TCP session passes the end of sshd's data on and keeps uploading.
+    #[tokio::test]
+    async fn fly_session_shuts_down_the_local_writer_when_sshd_finishes() {
+        let (request_tx, request_rx) = oneshot::channel();
+        let ssh_port = spawn_fake_sshd(|mut socket| async move {
+            let mut banner = [0u8; BANNER.len()];
+            socket.read_exact(&mut banner).await.unwrap();
+            socket.write_all(REPLY).await.unwrap();
+            socket.shutdown().await.unwrap();
+            let mut request = Vec::new();
+            socket.read_to_end(&mut request).await.unwrap();
+            request_tx.send(request).unwrap();
+        })
+        .await;
+        let (roost, client) = start_roost_and_client(ssh_port).await;
+        let conn = connect(&client, &roost).await;
+        let (local, mut ssh_client) = io::duplex(64 * 1024);
+        let (mut local_read, mut local_write) = io::split(local);
+        let ssh = async {
+            ssh_client.write_all(BANNER).await.unwrap();
+            let mut reply = Vec::new();
+            ssh_client.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, REPLY);
+            // Still connected after the end of sshd's data.
+            ssh_client.write_all(REQUEST).await.unwrap();
+            ssh_client.shutdown().await.unwrap();
+        };
+
+        let (result, ()) = within_timeout(async {
+            tokio::join!(
+                fly_session(
+                    &conn,
+                    &mut local_read,
+                    &mut local_write,
+                    HalfClose::Supported,
+                ),
+                ssh,
+            )
+        })
+        .await;
+
+        result.unwrap();
+        assert_eq!(request_rx.await.unwrap(), REQUEST);
         shut_down(conn, client, roost).await;
     }
 
