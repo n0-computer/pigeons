@@ -240,7 +240,12 @@ async fn prepare_pigeon(
     }
 }
 
-/// takes a TCP stream & adds it
+/// Runs one ssh session for a local TCP connection.
+///
+/// # Errors
+///
+/// Returns an error if the roost cannot be reached. A session that ends with an
+/// error, as it does when either side disconnects abruptly, is only logged.
 async fn bridge_connection(
     tcp_stream: TcpStream,
     endpoint: &Endpoint,
@@ -251,7 +256,12 @@ async fn bridge_connection(
     let conn = endpoint.connect(remote_id, PigeonsProtocol::ALPN).await?;
     tracing::debug!("bridge_connection: connected, bridging the TCP stream");
     let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
-    fly_session(&conn, &mut tcp_read, &mut tcp_write, HalfClose::Supported).await
+    // Logged at the level the roost uses for the same event.
+    if let Err(err) = fly_session(&conn, &mut tcp_read, &mut tcp_write, HalfClose::Supported).await
+    {
+        debug!("pigeon session ended with an error: {err:#}");
+    }
+    Ok(())
 }
 
 /// Runs one ssh session from a local byte stream to the roost over `conn`.
