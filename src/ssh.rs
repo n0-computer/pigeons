@@ -340,7 +340,7 @@ fn remove_host_block(content: &str, name: &str) -> anyhow::Result<String> {
                 }
             }
             Some((keyword, args)) if in_block => {
-                if keyword == "proxycommand" && args.contains("pigeons") {
+                if keyword == "proxycommand" && parse_pigeons_proxy_command(args).is_some() {
                     has_pigeons_proxy = true;
                 }
                 // Comments between directives belong to the block.
@@ -626,6 +626,18 @@ mod tests {
     #[test]
     fn remove_host_block_rejects_a_host_that_is_not_ours() {
         let content = "Host my-server\n    HostName example.com\n";
+
+        let err = remove_host_block(content, "my-server")
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("not configured to use pigeons"), "got: {err}");
+    }
+
+    /// Checks that a ProxyCommand which only mentions pigeons does not count as ours.
+    #[test]
+    fn remove_host_block_rejects_a_proxy_command_that_only_mentions_pigeons() {
+        let content = "Host my-server\n    ProxyCommand ssh -W %h:%p pigeons-gateway\n";
 
         let err = remove_host_block(content, "my-server")
             .unwrap_err()
