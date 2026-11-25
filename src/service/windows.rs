@@ -1,6 +1,6 @@
 use anyhow::{Context, anyhow, bail};
 
-use crate::{Service, ServiceParams};
+use crate::{Service, ServiceParams, ServiceRunState};
 
 #[cfg(target_os = "windows")]
 mod firewall;
@@ -180,6 +180,39 @@ impl WindowsService {
             Err(err) => return Err(err).context("failed to remove staged service binary"),
         }
         Ok(())
+    }
+
+    /// Asks the service control manager whether the pigeons service is running.
+    pub(crate) fn run_state() -> ServiceRunState {
+        let service_manager =
+            match ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) {
+                Ok(service_manager) => service_manager,
+                Err(err) => {
+                    tracing::debug!("failed to connect to the service control manager: {err}");
+                    return ServiceRunState::Unknown;
+                }
+            };
+        let service =
+            match service_manager.open_service(Self::SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
+                Ok(service) => service,
+                Err(WinServiceError::Winapi(err))
+                    if err.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) =>
+                {
+                    return ServiceRunState::NotInstalled;
+                }
+                Err(err) => {
+                    tracing::debug!("failed to open the pigeons service: {err}");
+                    return ServiceRunState::Unknown;
+                }
+            };
+        match service.query_status() {
+            Ok(status) if status.current_state == ServiceState::Running => ServiceRunState::Running,
+            Ok(_) => ServiceRunState::NotRunning,
+            Err(err) => {
+                tracing::debug!("failed to query the pigeons service status: {err}");
+                ServiceRunState::Unknown
+            }
+        }
     }
 
     fn restart_blocking() -> anyhow::Result<()> {

@@ -215,7 +215,8 @@ pub fn service_run_state() -> ServiceRunState {
         "macos" => Command::new("launchctl")
             .args(["print", "system/computer.pigeons.daemon"])
             .output(),
-        "windows" => Command::new("sc").args(["query", "pigeons"]).output(),
+        #[cfg(target_os = "windows")]
+        "windows" => return WindowsService::run_state(),
         _ => return ServiceRunState::Unknown,
     };
     match output {
@@ -251,10 +252,6 @@ fn parse_run_state(os: &str, stdout: &str, stderr: &str) -> ServiceRunState {
         "macos" if stdout.contains("state = running") => ServiceRunState::Running,
         "macos" if stdout.contains("state = ") => ServiceRunState::NotRunning,
         "macos" if stderr.contains("Could not find service") => ServiceRunState::NotInstalled,
-        "windows" if stdout.contains("RUNNING") => ServiceRunState::Running,
-        "windows" if stdout.contains("STATE") => ServiceRunState::NotRunning,
-        // Error 1060: the service does not exist.
-        "windows" if stdout.contains("1060") => ServiceRunState::NotInstalled,
         _ => ServiceRunState::Unknown,
     }
 }
@@ -363,26 +360,6 @@ mod tests {
         assert_eq!(
             parse_run_state("macos", "", "permission denied"),
             ServiceRunState::Unknown
-        );
-    }
-
-    #[test]
-    fn parse_run_state_reads_sc_query() {
-        let running = "SERVICE_NAME: pigeons\n        STATE              : 4  RUNNING\n";
-        let stopped = "SERVICE_NAME: pigeons\n        STATE              : 1  STOPPED\n";
-        let missing = "[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\n";
-
-        assert_eq!(
-            parse_run_state("windows", running, ""),
-            ServiceRunState::Running
-        );
-        assert_eq!(
-            parse_run_state("windows", stopped, ""),
-            ServiceRunState::NotRunning
-        );
-        assert_eq!(
-            parse_run_state("windows", missing, ""),
-            ServiceRunState::NotInstalled
         );
     }
 
