@@ -2,7 +2,10 @@ use std::process::{Command, Stdio};
 
 use tempfile::TempPath;
 
-use crate::{Service, ServiceParams, service::service_relay_args};
+use crate::{
+    Service, ServiceParams,
+    service::{fill_template, service_relay_args},
+};
 
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone)]
@@ -75,24 +78,24 @@ impl MacosService {
         use std::io::Write as _;
 
         let relay_args = service_relay_args(&service_params.relay_url);
+        let binary_path = service_params
+            .binary_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("binary path is not valid UTF-8"))?;
 
         let mut temp_sh = tempfile::Builder::new()
             .prefix("pigeons_install-")
             .suffix(".sh")
             .tempfile_in("/tmp")?;
-        temp_sh.write_all(
-            Self::INSTALL_SH_BYTES
-                .replace("[SSHPORT]", &service_params.ssh_port.to_string())
-                .replace("[RELAYARGS]", &relay_args)
-                .replace(
-                    "[BINARYPATH]",
-                    service_params
-                        .binary_path
-                        .to_str()
-                        .ok_or_else(|| anyhow::anyhow!("binary path is not valid UTF-8"))?,
-                )
-                .as_bytes(),
-        )?;
+        let script = fill_template(
+            Self::INSTALL_SH_BYTES,
+            &[
+                ("[SSHPORT]", &service_params.ssh_port.to_string()),
+                ("[RELAYARGS]", &relay_args),
+                ("[BINARYPATH]", binary_path),
+            ],
+        );
+        temp_sh.write_all(script.as_bytes())?;
         // The file is deleted when the returned path is dropped, after the
         // script has run.
         Ok(temp_sh.into_temp_path())

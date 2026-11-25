@@ -121,6 +121,32 @@ fn service_relay_args(urls: &[String]) -> String {
         .collect()
 }
 
+/// Replaces the `[KEY]` placeholders of an install script template in one pass.
+///
+/// Inserted values are not searched for placeholders again, so a relay URL that
+/// contains `[BINARYPATH]` stays as it is.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn fill_template(template: &str, values: &[(&str, &str)]) -> String {
+    let mut filled = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('[') {
+        filled.push_str(&rest[..start]);
+        rest = &rest[start..];
+        match values.iter().find(|(key, _)| rest.starts_with(key)) {
+            Some((key, value)) => {
+                filled.push_str(value);
+                rest = &rest[key.len()..];
+            }
+            None => {
+                filled.push('[');
+                rest = &rest[1..];
+            }
+        }
+    }
+    filled.push_str(rest);
+    filled
+}
+
 pub async fn install(service_params: ServiceParams) -> anyhow::Result<()> {
     validate_relay_urls(&service_params.relay_url)?;
     tracing::info!(
@@ -389,6 +415,26 @@ mod tests {
             let err = validate(url).unwrap_err().to_string();
             assert!(err.contains("service definition"), "{url}: {err}");
         }
+    }
+
+    /// Checks that a placeholder inside an inserted value is not replaced again.
+    #[test]
+    fn fill_template_does_not_fill_inserted_values() {
+        let template = "[BINARYPATH] roost --ssh-port [SSHPORT][RELAYARGS] [UNKNOWN]";
+        let values = [
+            ("[SSHPORT]", "22"),
+            (
+                "[RELAYARGS]",
+                " --relay-url \"https://relay.example.com/[BINARYPATH]\"",
+            ),
+            ("[BINARYPATH]", "/usr/bin/pigeons"),
+        ];
+
+        assert_eq!(
+            fill_template(template, &values),
+            "/usr/bin/pigeons roost --ssh-port 22 \
+             --relay-url \"https://relay.example.com/[BINARYPATH]\" [UNKNOWN]"
+        );
     }
 
     /// Checks that relay URLs reach the roost unchanged through `bash -c`.
