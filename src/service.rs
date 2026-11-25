@@ -114,7 +114,7 @@ fn is_service_safe_url_char(c: char) -> bool {
 /// Each URL is put in double quotes, so the shell takes characters such as `?`
 /// and `*` literally. The URLs must have passed [`validate_relay_urls`], which
 /// rejects the characters that double quotes do not protect.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn service_relay_args(urls: &[String]) -> String {
     urls.iter()
         .map(|url| format!(" --relay-url \"{url}\""))
@@ -284,6 +284,7 @@ pub fn service_log() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use std::fs;
 
     use super::*;
@@ -394,7 +395,7 @@ mod tests {
     ///
     /// The working directory holds a file that the URL matches as a glob pattern.
     /// Unquoted, bash would replace the URL with the file name.
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn service_relay_args_survive_the_shell() {
         let urls = vec!["https://relay.example.com/*".to_string()];
