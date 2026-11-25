@@ -218,7 +218,8 @@ pub async fn list_tunnel_hosts() -> anyhow::Result<Vec<SshConfigPigeonEntry>> {
 /// Finds the pigeons-managed Host blocks in ssh config content.
 fn parse_tunnel_hosts(content: &str) -> Vec<SshConfigPigeonEntry> {
     let mut entries = Vec::new();
-    // The patterns of the current Host block, or `None` outside a Host block.
+    // The name of the current Host block, or `None` outside a Host block with a
+    // single pattern.
     let mut current_host: Option<&str> = None;
     let mut current_endpoint: Option<String> = None;
 
@@ -233,7 +234,9 @@ fn parse_tunnel_hosts(content: &str) -> Vec<SshConfigPigeonEntry> {
                     endpoint_id: endpoint,
                 });
             }
-            current_host = (keyword == "host").then_some(args);
+            current_host = (keyword == "host")
+                .then(|| sole_host_pattern(args))
+                .flatten();
             current_endpoint = None;
         } else if keyword == "proxycommand"
             && let Some(endpoint_id) = parse_pigeons_proxy_command(args)
@@ -273,6 +276,17 @@ fn parse_config_line(line: &str) -> Option<(String, &str)> {
 /// Returns true for the keywords that start a new block in ssh config.
 fn is_block_start(keyword: &str) -> bool {
     keyword == "host" || keyword == "match"
+}
+
+/// Returns the pattern of a `Host` line that has exactly one pattern.
+///
+/// pigeons writes each route as a `Host` line with the route name as its sole
+/// pattern. A line with several patterns also applies to other hosts, so
+/// pigeons neither lists nor removes it.
+fn sole_host_pattern(args: &str) -> Option<&str> {
+    let mut patterns = args.split_whitespace();
+    let pattern = patterns.next()?;
+    patterns.next().is_none().then_some(pattern)
 }
 
 /// Parse a ProxyCommand value like "pigeons fly --stdio <endpoint_id>"
@@ -333,7 +347,7 @@ fn remove_host_block(content: &str, name: &str) -> anyhow::Result<String> {
                     end_block(&mut result, &mut held_back, has_pigeons_proxy)?;
                     in_block = false;
                 }
-                if keyword == "host" && args.split_whitespace().eq([name]) {
+                if keyword == "host" && sole_host_pattern(args) == Some(name) {
                     in_block = true;
                     has_pigeons_proxy = false;
                     continue;
@@ -717,6 +731,17 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "my-server");
         assert_eq!(entries[0].endpoint_id, "ABC");
+    }
+
+    /// Checks that list skips a Host line with several patterns, as remove does.
+    #[test]
+    fn parse_tunnel_hosts_skips_a_shared_host_line() {
+        let content = format!("Host a b\n    ProxyCommand pigeons fly --stdio DEF\n{PIGEON_BLOCK}");
+
+        let entries = parse_tunnel_hosts(&content);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "my-server");
     }
 
     #[test]
