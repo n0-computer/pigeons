@@ -19,8 +19,8 @@ pub fn home_ssh_dir() -> anyhow::Result<PathBuf> {
 ///
 /// The secret key file is the source of truth for the roost's identity. If it
 /// exists, it is loaded, and a missing or mismatched public key file is
-/// rewritten from it. A new key is generated only when the secret key file does
-/// not exist.
+/// rewritten from it. Failing to write the public key file only logs a warning.
+/// A new key is generated only when the secret key file does not exist.
 pub async fn dot_ssh_secret_key(ssh_dir: PathBuf) -> anyhow::Result<SecretKey> {
     let pub_key = ssh_dir.join("pigeons_ed25519.pub");
     let priv_key = ssh_dir.join("pigeons_ed25519");
@@ -55,9 +55,11 @@ pub async fn dot_ssh_secret_key(ssh_dir: PathBuf) -> anyhow::Result<SecretKey> {
                 pub_key.display()
             );
         }
-        fs::write(&pub_key, &expected_pub)
-            .await
-            .with_context(|| format!("failed to write {}", pub_key.display()))?;
+        // Only for the user's reference: nothing reads the file, so the roost
+        // can run without it.
+        if let Err(err) = fs::write(&pub_key, &expected_pub).await {
+            tracing::warn!("failed to write {}: {err}", pub_key.display());
+        }
     }
 
     Ok(secret_key)
@@ -524,6 +526,21 @@ mod tests {
             read_to_string(&pub_path).unwrap(),
             z32::encode(generated.public().as_bytes())
         );
+    }
+
+    /// Checks that the secret key loads when the public key file cannot be written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unwritable_public_key_keeps_the_secret_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let generated = dot_ssh_secret_key(dir.path().to_path_buf()).await.unwrap();
+        remove_file(dir.path().join("pigeons_ed25519.pub")).unwrap();
+        set_permissions(dir.path(), Permissions::from_mode(0o500)).unwrap();
+
+        let reloaded = dot_ssh_secret_key(dir.path().to_path_buf()).await;
+
+        set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(generated.to_bytes(), reloaded.unwrap().to_bytes());
     }
 
     #[tokio::test]
