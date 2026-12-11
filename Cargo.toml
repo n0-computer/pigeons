@@ -7,7 +7,7 @@ repository = "https://github.com/n0-computer/pigeons"
 readme = "README.md"
 keywords = ["networking"]
 categories = ["network-programming"]
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.91"
 
@@ -33,7 +33,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.104"
-iroh = "1.4.1"
+iroh = "1.7"
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 tracing = "0.1.44"
