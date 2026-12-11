@@ -61,7 +61,7 @@ dirs = "7.0.0"
 [target.'cfg(windows)'.dependencies.windows-service]
 version = "0.8.1"
 [target.'cfg(windows)'.dependencies.windows-sys]
-version = "0.61.2"
+version = "0.101.0"
 features = [
     "Win32_Foundation",
     "Win32_Security",
