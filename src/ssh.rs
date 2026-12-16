@@ -1,5 +1,5 @@
 use std::{
-    fmt,
+    fmt, io,
     path::{Path, PathBuf},
 };
 
@@ -8,6 +8,9 @@ use ed25519_dalek::SECRET_KEY_LENGTH;
 use homedir::my_home;
 use iroh::{PublicKey, SecretKey};
 use tokio::{fs, net::TcpStream};
+
+/// The known hosts file of pigeons routes, in the ssh directory.
+const KNOWN_HOSTS_FILE: &str = "pigeons_known_hosts";
 
 pub fn home_ssh_dir() -> anyhow::Result<PathBuf> {
     let distro_home = my_home()?.ok_or_else(|| anyhow::anyhow!("home directory not found"))?;
@@ -137,11 +140,15 @@ pub async fn add_tunnel_host(name: &str, endpoint_id: &PublicKey) -> anyhow::Res
     // so the new route would be silently ignored.
     let cleaned = remove_host_block(&existing, name)?;
 
+    // The key is stored unhashed under the endpoint id, so pigeons can forget it.
+    // iroh already authenticates the roost, so accepting a new key is safe.
     let block = format!(
         "Host {name}\n\
          \x20   ProxyCommand pigeons fly --stdio {endpoint_id}\n\
-         \x20   UserKnownHostsFile /dev/null\n\
-         \x20   StrictHostKeyChecking no\n"
+         \x20   HostKeyAlias {endpoint_id}\n\
+         \x20   UserKnownHostsFile ~/.ssh/{KNOWN_HOSTS_FILE}\n\
+         \x20   HashKnownHosts no\n\
+         \x20   StrictHostKeyChecking accept-new\n"
     );
 
     let mut new_content = cleaned;
@@ -153,7 +160,8 @@ pub async fn add_tunnel_host(name: &str, endpoint_id: &PublicKey) -> anyhow::Res
     }
     new_content.push_str(&block);
 
-    atomic_write(&config_path, &new_content).await
+    atomic_write(&config_path, &new_content).await?;
+    forget_host_key(&endpoint_id.to_string()).await
 }
 
 /// Remove a pigeon host entry from ~/.ssh/config
@@ -175,7 +183,45 @@ pub async fn remove_tunnel_host(name: &str) -> anyhow::Result<()> {
         bail!("no host '{name}' found in ssh config");
     }
 
-    atomic_write(&config_path, &cleaned).await
+    let entries = list_tunnel_hosts().await?;
+    atomic_write(&config_path, &cleaned).await?;
+    if let Some(removed) = entries.iter().find(|entry| entry.name == name)
+        && !entries
+            .iter()
+            .any(|entry| entry.name != name && entry.endpoint_id == removed.endpoint_id)
+    {
+        forget_host_key(&removed.endpoint_id).await?;
+    }
+    Ok(())
+}
+
+/// Removes the sshd host key stored for an endpoint from the pigeons known hosts file.
+async fn forget_host_key(endpoint_id: &str) -> anyhow::Result<()> {
+    let path = home_ssh_dir()?.join(KNOWN_HOSTS_FILE);
+    let content = match fs::read_to_string(&path).await {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
+    let remaining = remove_known_host(&content, endpoint_id);
+    if remaining != content {
+        atomic_write(&path, &remaining).await?;
+    }
+    Ok(())
+}
+
+/// Removes the lines of known hosts content whose host patterns include `alias`.
+fn remove_known_host(content: &str, alias: &str) -> String {
+    content
+        .lines()
+        .filter(|line| {
+            let hosts = line.split_whitespace().next().unwrap_or_default();
+            !hosts
+                .split(',')
+                .any(|host| host.eq_ignore_ascii_case(alias))
+        })
+        .flat_map(|line| [line, "\n"])
+        .collect()
 }
 
 /// List all pigeons-managed entries in ~/.ssh/config by finding Host blocks
@@ -401,6 +447,26 @@ mod tests {
             .to_string();
 
         assert!(err.contains("not configured to use pigeons"), "got: {err}");
+    }
+
+    #[test]
+    fn remove_known_host_removes_only_the_alias() {
+        let content = "ABC ssh-ed25519 AAAA1\n\
+                       abcd ssh-ed25519 AAAA2\n\
+                       x,abc ssh-rsa AAAA3\n\
+                       # comment\n";
+
+        assert_eq!(
+            remove_known_host(content, "abc"),
+            "abcd ssh-ed25519 AAAA2\n# comment\n"
+        );
+    }
+
+    #[test]
+    fn remove_known_host_keeps_content_without_the_alias() {
+        let content = "abcd ssh-ed25519 AAAA2\n";
+
+        assert_eq!(remove_known_host(content, "abc"), content);
     }
 
     #[test]

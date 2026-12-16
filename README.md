@@ -51,6 +51,11 @@ can and falling back to relay servers when it cannot.
 runs `pigeons fly --stdio`, so `ssh` reaches the tunnel over that command's
 stdin and stdout.
 
+ssh keeps the roost's host key in `~/.ssh/pigeons_known_hosts`, under the
+endpoint ID. It accepts the key on the first connection, because iroh already
+authenticates the roost. If the roost's sshd host key changes, run
+`pigeons add` again to accept the new key.
+
 ## Installation
 
 Download a binary for your operating system from [Releases], or use the install
