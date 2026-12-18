@@ -14,6 +14,8 @@ use tokio::{
 pub struct Config {
     /// Whether to send metrics to iroh-services. `None` means we have not asked.
     pub telemetry_enabled: Option<bool>,
+    /// Whether to find peers on the local network via mDNS. Off unless `Some(true)`.
+    pub mdns_enabled: Option<bool>,
 }
 
 impl Config {
@@ -29,6 +31,7 @@ impl Config {
 
         Ok(Self {
             telemetry_enabled: user.telemetry_enabled.or(system.telemetry_enabled),
+            mdns_enabled: user.mdns_enabled.or(system.mdns_enabled),
         })
     }
 
@@ -185,6 +188,7 @@ mod tests {
     fn empty_config() {
         let config = toml::from_str::<Config>("").unwrap();
         assert_eq!(config.telemetry_enabled, None);
+        assert_eq!(config.mdns_enabled, None);
     }
 
     #[tokio::test]
@@ -274,18 +278,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stored_telemetry_choice_round_trips() {
+    async fn stored_config_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("config.toml");
 
         for enabled in [true, false] {
             let config = Config {
                 telemetry_enabled: Some(enabled),
+                mdns_enabled: Some(enabled),
             };
             config.store_to(&path).await.unwrap();
 
             let loaded = Config::load_from(&path).await.unwrap();
             assert_eq!(loaded.telemetry_enabled, Some(enabled));
+            assert_eq!(loaded.mdns_enabled, Some(enabled));
         }
     }
 

@@ -149,6 +149,22 @@ a root shell instead of through `sudo` leaves nothing to trace an answer back
 to, so the service stays opted out until you set `telemetry_enabled` in the
 machine-wide config yourself.
 
+## Local network discovery
+
+By default, pigeons needs internet access to look up an endpoint ID, even when
+both machines are on the same network. To also find machines on the local
+network via mDNS, set this in the config file on both sides:
+
+```toml
+mdns_enabled = true
+```
+
+For a roost running as a service, set it in the machine-wide config (see
+[Telemetry](#telemetry)) and run `pigeons service restart`.
+
+This is off by default, because it announces your endpoint ID and addresses to
+everyone on the local network.
+
 ## Commands
 
 ```bash

@@ -34,6 +34,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.104"
 iroh = "1.7"
+iroh-mdns-address-lookup = "0.6.1"
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 tracing = "0.1.44"
