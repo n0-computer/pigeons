@@ -181,13 +181,7 @@ impl Tunnel {
             .connect(remote, PigeonsProtocol::ALPN)
             .await?;
         tracing::debug!("fly_stdio: connected, bridging stdin/stdout");
-        fly_session(
-            &conn,
-            &mut io::stdin(),
-            &mut io::stdout(),
-            HalfClose::Unsupported,
-        )
-        .await
+        fly_session(&conn, io::stdin(), io::stdout(), HalfClose::Unsupported).await
     }
 
     pub async fn close(&self) -> Result<()> {
@@ -255,10 +249,9 @@ async fn bridge_connection(
     tracing::debug!("bridge_connection: connecting to {remote_id}");
     let conn = endpoint.connect(remote_id, PigeonsProtocol::ALPN).await?;
     tracing::debug!("bridge_connection: connected, bridging the TCP stream");
-    let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
+    let (tcp_read, tcp_write) = tcp_stream.into_split();
     // Logged at the level the roost uses for the same event.
-    if let Err(err) = fly_session(&conn, &mut tcp_read, &mut tcp_write, HalfClose::Supported).await
-    {
+    if let Err(err) = fly_session(&conn, tcp_read, tcp_write, HalfClose::Supported).await {
         debug!("pigeon session ended with an error: {err:#}");
     }
     Ok(())
@@ -272,20 +265,20 @@ async fn bridge_connection(
 /// ends the wait through the connection's idle timeout.
 pub(crate) async fn fly_session<R, W>(
     conn: &Connection,
-    local_read: &mut R,
-    local_write: &mut W,
+    local_read: R,
+    local_write: W,
     half_close: HalfClose,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let (mut iroh_send, mut iroh_recv) = conn.open_bi().await?;
+    let (mut iroh_send, iroh_recv) = conn.open_bi().await?;
     let result = bridge_streams(
         local_read,
         local_write,
         &mut iroh_send,
-        &mut iroh_recv,
+        iroh_recv,
         half_close,
     )
     .await;
@@ -321,6 +314,10 @@ pub(crate) enum HalfClose {
 /// copying. With [`HalfClose::Unsupported`], the bridge returns as soon as the
 /// peer has finished, and finishes `iroh_send` if it is still open.
 ///
+/// Consumes `local_read`, `local_write`, and `iroh_recv` so they are dropped
+/// as soon as the bridge ends: the local socket closes immediately, and an
+/// unfinished `iroh_recv` sends `STOP_SENDING` to the peer.
+///
 /// If a direction fails, the bridge returns the error at once, and resets
 /// `iroh_send` unless it is already finished. The peer then sees an error
 /// rather than a stream that looks complete but is truncated.
@@ -328,10 +325,10 @@ pub(crate) enum HalfClose {
 /// The caller must keep the connection open until the peer has the data.
 /// Dropping it closes the connection and discards data still in flight.
 pub(crate) async fn bridge_streams<R, W>(
-    local_read: &mut R,
-    local_write: &mut W,
+    mut local_read: R,
+    mut local_write: W,
     iroh_send: &mut SendStream,
-    iroh_recv: &mut RecvStream,
+    mut iroh_recv: RecvStream,
     half_close: HalfClose,
 ) -> io::Result<()>
 where
@@ -341,13 +338,13 @@ where
     let mut upload_finished = false;
     let result = {
         let upload = async {
-            copy_flush(local_read, iroh_send).await?;
+            copy_flush(&mut local_read, iroh_send).await?;
             iroh_send.finish().map_err(io::Error::other)?;
             upload_finished = true;
             io::Result::Ok(())
         };
         let download = async {
-            copy_flush(iroh_recv, local_write).await?;
+            copy_flush(&mut iroh_recv, &mut local_write).await?;
             local_write.shutdown().await
         };
         match half_close {
