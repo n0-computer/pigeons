@@ -15,6 +15,10 @@ carrier pigeons for your SSH connections
 
 <div align="center">
   <h3>
+    <a href="https://pigeons.computer">
+      Website
+    </a>
+    <span> | </span>
     <a href="https://github.com/n0-computer/pigeons/releases">
       Releases
     </a>
