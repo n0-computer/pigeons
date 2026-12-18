@@ -14,7 +14,7 @@ Description=pigeons
 Type=simple
 WorkingDirectory=~
 Environment=RUST_LOG=info
-ExecStart=/bin/bash -c '[BINARYPATH] roost --ssh-port [SSHPORT][RELAYARGS]'
+ExecStart=[BINARYPATH] roost --ssh-port [SSHPORT][RELAYARGS]
 Restart=on-failure
 RestartSec=3s
 
