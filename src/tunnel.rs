@@ -10,6 +10,7 @@ use iroh::{
     endpoint::{RelayMode, presets},
     protocol::Router,
 };
+use iroh_mdns_address_lookup::MdnsAddressLookup;
 use iroh_services::ApiSecret;
 use tokio::{
     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -86,9 +87,13 @@ impl TunnelBuilder {
             self.relay_urls.iter().cloned().collect()
         };
 
-        let builder = Endpoint::builder(presets::N0)
+        let mut builder = Endpoint::builder(presets::N0)
             .secret_key(self.secret_key.clone())
             .relay_mode(RelayMode::Custom(relay_map));
+        if self.config.mdns_enabled.unwrap_or(false) {
+            tracing::debug!("mDNS lookup enabled");
+            builder = builder.address_lookup(MdnsAddressLookup::builder());
+        }
 
         let endpoint = builder.bind().await?;
         tracing::info!("endpoint bound, id={}", endpoint.id());
