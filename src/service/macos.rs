@@ -4,7 +4,7 @@ use tempfile::TempPath;
 
 use crate::{
     Service, ServiceParams,
-    service::{macos_relay_args, xml_escape},
+    service::{fill_template, macos_relay_args, xml_escape},
 };
 
 #[cfg(target_os = "macos")]
@@ -87,12 +87,14 @@ impl MacosService {
             .prefix("pigeons_install-")
             .suffix(".sh")
             .tempfile_in("/tmp")?;
-        // Replace `[RELAYARGS]` last so relay URLs containing other placeholders
-        // are not substituted.
-        let script = Self::INSTALL_SH_BYTES
-            .replace("[SSHPORT]", &service_params.ssh_port.to_string())
-            .replace("[BINARYPATH]", &xml_escape(binary_path))
-            .replace("[RELAYARGS]", &relay_args);
+        let script = fill_template(
+            Self::INSTALL_SH_BYTES,
+            &[
+                ("SSHPORT", &service_params.ssh_port.to_string()),
+                ("BINARYPATH", &xml_escape(binary_path)),
+                ("RELAYARGS", &relay_args),
+            ],
+        );
         temp_sh.write_all(script.as_bytes())?;
         // The file is deleted when the returned path is dropped, after the
         // script has run.

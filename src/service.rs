@@ -60,6 +60,10 @@ pub fn resolve_binary_path() -> anyhow::Result<PathBuf> {
         let path_str = resolved
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("binary path is not valid UTF-8: {resolved:?}"))?;
+        // A line break would end the heredoc of an install script.
+        if path_str.chars().any(char::is_control) {
+            bail!("binary path contains control characters: {resolved:?}");
+        }
 
         if !SENSIBLE_PREFIXES
             .iter()
@@ -98,6 +102,32 @@ pub fn validate_relay_urls(urls: &[String]) -> anyhow::Result<()> {
         RelayUrl::from_str(url).map_err(|err| anyhow!("invalid relay URL '{url}': {err}"))?;
     }
     Ok(())
+}
+
+/// Replaces each `[KEY]` placeholder in `template`, without searching inserted values.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn fill_template(template: &str, values: &[(&str, &str)]) -> String {
+    let mut filled = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once('[') {
+        filled.push_str(before);
+        let replacement = values.iter().find_map(|(key, value)| {
+            let after_key = after.strip_prefix(key)?.strip_prefix(']')?;
+            Some((*value, after_key))
+        });
+        match replacement {
+            Some((value, after_key)) => {
+                filled.push_str(value);
+                rest = after_key;
+            }
+            None => {
+                filled.push('[');
+                rest = after;
+            }
+        }
+    }
+    filled.push_str(rest);
+    filled
 }
 
 /// Quotes and escapes an item for a systemd `ExecStart=` line.
@@ -412,6 +442,25 @@ mod tests {
         assert_eq!(
             systemd_quote_exec_path(r#"/opt/my $dir "a"\pigeons%1"#),
             r#""/opt/my $dir \"a\"\\pigeons%%1""#
+        );
+    }
+
+    #[test]
+    fn fill_template_does_not_fill_inserted_values() {
+        let template = "[BINARYPATH] roost --ssh-port [SSHPORT][RELAYARGS] [UNKNOWN]";
+        let values = [
+            ("BINARYPATH", "/opt/[RELAYARGS]/pigeons"),
+            ("SSHPORT", "22"),
+            (
+                "RELAYARGS",
+                " --relay-url https://relay.example.com/[SSHPORT]",
+            ),
+        ];
+
+        assert_eq!(
+            fill_template(template, &values),
+            "/opt/[RELAYARGS]/pigeons roost --ssh-port 22 \
+             --relay-url https://relay.example.com/[SSHPORT] [UNKNOWN]"
         );
     }
 
