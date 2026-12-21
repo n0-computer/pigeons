@@ -3,11 +3,13 @@ $ErrorActionPreference = 'Stop'
 $runs = [int]$env:RUNS
 $testArgs = @(if ($env:TEST_ARGS) { $env:TEST_ARGS -split ' ' })
 
-$exe = cargo test --locked --all-features --lib --no-run --message-format=json |
-    ForEach-Object { $_ | ConvertFrom-Json } |
+# Collected first: stopping the pipeline early would kill cargo.
+$messages = cargo test --locked --all-features --lib --no-run --message-format=json
+if ($LASTEXITCODE -ne 0) { throw "build failed" }
+$exe = $messages | ForEach-Object { $_ | ConvertFrom-Json } |
     Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable -and $_.profile.test } |
     Select-Object -First 1 -ExpandProperty executable
-if ($LASTEXITCODE -ne 0 -or -not $exe) { throw "build failed" }
+if (-not $exe) { throw "no test binary in cargo output" }
 "test binary: $exe"
 "test args: $testArgs"
 
