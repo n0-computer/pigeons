@@ -60,6 +60,10 @@ pub fn resolve_binary_path() -> anyhow::Result<PathBuf> {
         let path_str = resolved
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("binary path is not valid UTF-8: {resolved:?}"))?;
+        // A line break would end the heredoc of an install script.
+        if path_str.chars().any(char::is_control) {
+            bail!("binary path contains control characters: {resolved:?}");
+        }
 
         if !SENSIBLE_PREFIXES
             .iter()
