@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow};
 use iroh::{
     Endpoint, EndpointId, RelayMap, RelayUrl, SecretKey,
     address_lookup::{DnsAddressLookup, PkarrResolver},
-    endpoint::{Connection, RecvStream, RelayMode, SendStream, presets},
+    endpoint::{Connection, RecvStream, RelayMode, SendStream, WriteError, presets},
     protocol::Router,
 };
 use iroh_services::ApiSecret;
@@ -318,6 +318,8 @@ pub(crate) enum HalfClose {
 /// as soon as the bridge ends: the local socket closes immediately, and an
 /// unfinished `iroh_recv` sends `STOP_SENDING` to the peer.
 ///
+/// If the peer stops reading, only the upload ends.
+///
 /// If a direction fails, the bridge returns the error at once, and resets
 /// `iroh_send` unless it is already finished. The peer then sees an error
 /// rather than a stream that looks complete but is truncated.
@@ -338,8 +340,12 @@ where
     let mut upload_finished = false;
     let result = {
         let upload = async {
-            copy_flush(&mut local_read, iroh_send).await?;
-            iroh_send.finish().map_err(io::Error::other)?;
+            match copy_flush(&mut local_read, iroh_send).await {
+                Ok(_) => iroh_send.finish().map_err(io::Error::other)?,
+                // The peer's data may still be on the way.
+                Err(err) if is_stopped(&err) => {}
+                Err(err) => return Err(err),
+            }
             upload_finished = true;
             io::Result::Ok(())
         };
@@ -398,6 +404,13 @@ where
         writer.flush().await?;
         total += n as u64;
     }
+}
+
+/// Returns whether `err` means the peer stopped reading the stream.
+fn is_stopped(err: &io::Error) -> bool {
+    err.get_ref()
+        .and_then(|err| err.downcast_ref::<WriteError>())
+        .is_some_and(|err| matches!(err, WriteError::Stopped(_)))
 }
 
 fn iroh_services_api_secret(config: &Config) -> Result<Option<ApiSecret>> {
