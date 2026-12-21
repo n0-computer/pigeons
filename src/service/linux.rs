@@ -1,9 +1,11 @@
-use std::{
-    path::PathBuf,
-    process::{Command, Stdio},
-};
+use std::process::{Command, Stdio};
 
-use crate::{Service, ServiceParams};
+use tempfile::TempPath;
+
+use crate::{
+    Service, ServiceParams,
+    service::{systemd_quote_exec_path, systemd_relay_args},
+};
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
@@ -72,38 +74,32 @@ impl LinuxService {
     const INSTALL_SH_BYTES: &str = include_str!("../../service/install_linux.sh");
     const UNINSTALL_SH_BYTES: &str = include_str!("../../service/uninstall_linux.sh");
 
-    fn init_install_script(service_params: ServiceParams) -> anyhow::Result<PathBuf> {
+    fn init_install_script(service_params: ServiceParams) -> anyhow::Result<TempPath> {
         use std::io::Write as _;
 
-        let mut relay_args = String::new();
-        for url in &service_params.relay_url {
-            relay_args.push_str(&format!(" --relay-url {url}"));
-        }
+        let relay_args = systemd_relay_args(&service_params.relay_url);
+        let binary_path = service_params
+            .binary_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("binary path is not valid UTF-8"))?;
 
         let mut temp_sh = tempfile::Builder::new()
             .prefix("pigeons_install-")
             .suffix(".sh")
             .tempfile_in("/tmp")?;
-        temp_sh.write_all(
-            Self::INSTALL_SH_BYTES
-                .replace("[SSHPORT]", &service_params.ssh_port.to_string())
-                .replace("[RELAYARGS]", &relay_args)
-                .replace(
-                    "[BINARYPATH]",
-                    service_params
-                        .binary_path
-                        .to_str()
-                        .ok_or_else(|| anyhow::anyhow!("binary path is not valid UTF-8"))?,
-                )
-                .as_bytes(),
-        )?;
-        let sh_path = temp_sh.path().to_path_buf();
-        temp_sh.keep()?;
-
-        Ok(sh_path)
+        // Replace `[RELAYARGS]` last so relay URLs containing other placeholders
+        // are not substituted.
+        let script = Self::INSTALL_SH_BYTES
+            .replace("[SSHPORT]", &service_params.ssh_port.to_string())
+            .replace("[BINARYPATH]", &systemd_quote_exec_path(binary_path))
+            .replace("[RELAYARGS]", &relay_args);
+        temp_sh.write_all(script.as_bytes())?;
+        // The file is deleted when the returned path is dropped, after the
+        // script has run.
+        Ok(temp_sh.into_temp_path())
     }
 
-    fn init_uninstall_script() -> anyhow::Result<PathBuf> {
+    fn init_uninstall_script() -> anyhow::Result<TempPath> {
         use std::io::Write as _;
 
         let mut temp_sh = tempfile::Builder::new()
@@ -111,9 +107,8 @@ impl LinuxService {
             .suffix(".sh")
             .tempfile_in("/tmp")?;
         temp_sh.write_all(Self::UNINSTALL_SH_BYTES.as_bytes())?;
-        let sh_path = temp_sh.path().to_path_buf();
-        temp_sh.keep()?;
-
-        Ok(sh_path)
+        // The file is deleted when the returned path is dropped, after the
+        // script has run.
+        Ok(temp_sh.into_temp_path())
     }
 }

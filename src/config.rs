@@ -250,6 +250,8 @@ mod tests {
         assert_eq!(dir_mode & 0o777, 0o755);
     }
 
+    // On Windows, homedir::home tears down COM under netwatch's WMI calls in parallel tests.
+    #[cfg(unix)]
     #[test]
     fn config_path_for_user_lands_in_that_users_home() {
         let me = whoami::username().expect("running as some user");

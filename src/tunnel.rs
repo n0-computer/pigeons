@@ -1,5 +1,5 @@
 use std::{
-    env, panic,
+    env, future, panic,
     path::PathBuf,
     str::{self, FromStr},
 };
@@ -7,7 +7,8 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use iroh::{
     Endpoint, EndpointId, RelayMap, RelayUrl, SecretKey,
-    endpoint::{RelayMode, presets},
+    address_lookup::{DnsAddressLookup, PkarrResolver},
+    endpoint::{Connection, RecvStream, RelayMode, SendStream, WriteError, presets},
     protocol::Router,
 };
 use iroh_services::ApiSecret;
@@ -15,7 +16,7 @@ use tokio::{
     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::{
     config::Config,
@@ -86,9 +87,19 @@ impl TunnelBuilder {
             self.relay_urls.iter().cloned().collect()
         };
 
-        let builder = Endpoint::builder(presets::N0)
-            .secret_key(self.secret_key.clone())
-            .relay_mode(RelayMode::Custom(relay_map));
+        let builder = if self.roost.is_some() {
+            // Clients find a roost by its endpoint ID, so a roost publishes its
+            // addresses.
+            Endpoint::builder(presets::N0)
+        } else {
+            // A flying pigeon only dials out, and its ID is thrown away on exit.
+            // It resolves the roost's addresses but publishes none of its own.
+            Endpoint::builder(presets::Minimal)
+                .address_lookup(PkarrResolver::n0_dns())
+                .address_lookup(DnsAddressLookup::n0_dns())
+        }
+        .secret_key(self.secret_key.clone())
+        .relay_mode(RelayMode::Custom(relay_map));
 
         let endpoint = builder.bind().await?;
         tracing::info!("endpoint bound, id={}", endpoint.id());
@@ -147,10 +158,16 @@ impl Tunnel {
         Ok(builder)
     }
 
+    /// Forwards connections to a local port to the roost `remote`.
+    ///
+    /// Binds a free port on 127.0.0.1 and prints it, so you can connect with ssh.
     pub async fn fly(&self, remote: EndpointId) -> Result<()> {
-        let bind_addr = format!("127.0.0.1:{}", 0);
-        let listener = TcpListener::bind(&bind_addr).await?;
-        tracing::info!("fly: listening on {}", listener.local_addr()?);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tracing::info!("fly: listening on 127.0.0.1:{port}");
+        println!("pigeon is ready on 127.0.0.1:{port}");
+        println!();
+        println!("  Fly with: ssh -p {port} <user>@127.0.0.1");
         prepare_pigeon(self.endpoint().clone(), listener, remote).await
     }
 
@@ -163,22 +180,8 @@ impl Tunnel {
             .endpoint()
             .connect(remote, PigeonsProtocol::ALPN)
             .await?;
-        tracing::debug!("fly_stdio: connected, opening bidirectional stream");
-        let (mut iroh_send, mut iroh_recv) = conn.open_bi().await?;
-        tracing::debug!("fly_stdio: bridging stdin/stdout");
-
-        let mut stdin = io::stdin();
-        let mut stdout = io::stdout();
-
-        let stdin_to_iroh = copy_flush(&mut stdin, &mut iroh_send);
-        let iroh_to_stdout = copy_flush(&mut iroh_recv, &mut stdout);
-
-        tokio::select! {
-            result = stdin_to_iroh => { result?; }
-            result = iroh_to_stdout => { result?; }
-        }
-
-        Ok(())
+        tracing::debug!("fly_stdio: connected, bridging stdin/stdout");
+        fly_session(&conn, io::stdin(), io::stdout(), HalfClose::Unsupported).await
     }
 
     pub async fn close(&self) -> Result<()> {
@@ -231,7 +234,12 @@ async fn prepare_pigeon(
     }
 }
 
-/// takes a TCP stream & adds it
+/// Runs one ssh session for a local TCP connection.
+///
+/// # Errors
+///
+/// Returns an error if the roost cannot be reached. A session that ends with an
+/// error, as it does when either side disconnects abruptly, is only logged.
 async fn bridge_connection(
     tcp_stream: TcpStream,
     endpoint: &Endpoint,
@@ -240,35 +248,152 @@ async fn bridge_connection(
     tcp_stream.set_nodelay(true)?;
     tracing::debug!("bridge_connection: connecting to {remote_id}");
     let conn = endpoint.connect(remote_id, PigeonsProtocol::ALPN).await?;
-    tracing::debug!("bridge_connection: connected, opening bi stream");
-    let (mut iroh_send, mut iroh_recv) = conn.open_bi().await?;
-    let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
-
-    let tcp_to_iroh = copy_flush(&mut tcp_read, &mut iroh_send);
-    let iroh_to_tcp = copy_flush(&mut iroh_recv, &mut tcp_write);
-
-    tokio::select! {
-        result = tcp_to_iroh => {
-            let _ = result;
-        }
-        result = iroh_to_tcp => {
-            let _ = result;
-        }
+    tracing::debug!("bridge_connection: connected, bridging the TCP stream");
+    let (tcp_read, tcp_write) = tcp_stream.into_split();
+    // Logged at the level the roost uses for the same event.
+    if let Err(err) = fly_session(&conn, tcp_read, tcp_write, HalfClose::Supported).await {
+        debug!("pigeon session ended with an error: {err:#}");
     }
-
     Ok(())
 }
 
-/// Copy data from reader to writer, flushing after every write.
-/// Unlike `tokio::io::copy` (which buffers 8KB before flushing),
-/// this ensures interactive data like SSH keystrokes are forwarded
-/// immediately.
-pub(crate) async fn copy_flush<R, W>(reader: &mut R, writer: &mut W) -> io::Result<u64>
+/// Runs one ssh session from a local byte stream to the roost over `conn`.
+///
+/// Opens a stream pair and bridges it with the local stream. After the bridge
+/// ends cleanly, waits until the roost has acknowledged all data, then closes
+/// `conn`. Closing earlier would discard data still in flight. A dead roost
+/// ends the wait through the connection's idle timeout.
+pub(crate) async fn fly_session<R, W>(
+    conn: &Connection,
+    local_read: R,
+    local_write: W,
+    half_close: HalfClose,
+) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = [0u8; 8 * 1024];
+    let (mut iroh_send, iroh_recv) = conn.open_bi().await?;
+    let result = bridge_streams(
+        local_read,
+        local_write,
+        &mut iroh_send,
+        iroh_recv,
+        half_close,
+    )
+    .await;
+    // After a reset there is nothing left to deliver. Also, noq does not wake
+    // `stopped()` when the peer acknowledges a reset, so the wait would hang.
+    if result.is_ok()
+        && let Err(err) = iroh_send.stopped().await
+    {
+        debug!("send stream ended before delivery was confirmed: {err}");
+    }
+    conn.close(0u32.into(), b"done");
+    Ok(result?)
+}
+
+/// Whether the local side of a tunnel can end one direction and keep the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HalfClose {
+    /// The local writer can be shut down on its own, as a TCP socket can.
+    Supported,
+    /// The local writer ends only when the process exits, as standard output does.
+    ///
+    /// The session then ends as soon as the peer has finished sending. The
+    /// local side would never learn otherwise that the peer is done, and would
+    /// wait for it forever.
+    Unsupported,
+}
+
+/// Copies data between a local byte stream and an iroh stream pair.
+///
+/// Each direction ends on its own, and the bridge returns once both have
+/// ended. When the local reader ends, `iroh_send` is finished, and when the
+/// peer finishes, `local_write` is shut down, while the other direction keeps
+/// copying. With [`HalfClose::Unsupported`], the bridge returns as soon as the
+/// peer has finished, and finishes `iroh_send` if it is still open.
+///
+/// Consumes `local_read`, `local_write`, and `iroh_recv` so they are dropped
+/// as soon as the bridge ends: the local socket closes immediately, and an
+/// unfinished `iroh_recv` sends `STOP_SENDING` to the peer.
+///
+/// If the peer stops reading, only the upload ends.
+///
+/// If a direction fails, the bridge returns the error at once, and resets
+/// `iroh_send` unless it is already finished. The peer then sees an error
+/// rather than a stream that looks complete but is truncated.
+///
+/// The caller must keep the connection open until the peer has the data.
+/// Dropping it closes the connection and discards data still in flight.
+pub(crate) async fn bridge_streams<R, W>(
+    mut local_read: R,
+    mut local_write: W,
+    iroh_send: &mut SendStream,
+    mut iroh_recv: RecvStream,
+    half_close: HalfClose,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut upload_finished = false;
+    let result = {
+        let upload = async {
+            match copy_flush(&mut local_read, iroh_send).await {
+                Ok(_) => iroh_send.finish().map_err(io::Error::other)?,
+                // The peer's data may still be on the way.
+                Err(err) if is_stopped(&err) => {}
+                Err(err) => return Err(err),
+            }
+            upload_finished = true;
+            io::Result::Ok(())
+        };
+        let download = async {
+            copy_flush(&mut iroh_recv, &mut local_write).await?;
+            local_write.shutdown().await
+        };
+        match half_close {
+            HalfClose::Supported => tokio::try_join!(upload, download).map(|_| ()),
+            HalfClose::Unsupported => tokio::select! {
+                result = async {
+                    upload.await?;
+                    future::pending().await
+                } => result,
+                result = download => result,
+            },
+        }
+    };
+    // Both calls fail only if the stream was already reset, which is harmless
+    // here.
+    match result {
+        Ok(()) if !upload_finished => iroh_send.finish().ok(),
+        Err(_) if !upload_finished => iroh_send.reset(0u32.into()).ok(),
+        _ => None,
+    };
+    result
+}
+
+/// Size of the buffer for each copy direction of a tunnel.
+///
+/// SSH sends channel data in packets of up to 32 KiB. A larger buffer moves
+/// bulk transfers such as scp in fewer reads and writes, which matters most for
+/// stdin and stdout: tokio serves each of their reads and writes on a blocking
+/// thread.
+const COPY_BUF_SIZE: usize = 64 * 1024;
+
+/// Copies data from reader to writer, flushing after every write.
+///
+/// Unlike `tokio::io::copy`, which buffers before it flushes, this forwards
+/// interactive data such as SSH keystrokes immediately.
+async fn copy_flush<R, W>(reader: &mut R, writer: &mut W) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    // On the heap: an array this size would make every future that holds a
+    // copy direction 64 KiB larger.
+    let mut buf = vec![0u8; COPY_BUF_SIZE];
     let mut total = 0u64;
     loop {
         let n = reader.read(&mut buf).await?;
@@ -279,6 +404,13 @@ where
         writer.flush().await?;
         total += n as u64;
     }
+}
+
+/// Returns whether `err` means the peer stopped reading the stream.
+fn is_stopped(err: &io::Error) -> bool {
+    err.get_ref()
+        .and_then(|err| err.downcast_ref::<WriteError>())
+        .is_some_and(|err| matches!(err, WriteError::Stopped(_)))
 }
 
 fn iroh_services_api_secret(config: &Config) -> Result<Option<ApiSecret>> {

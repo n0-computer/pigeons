@@ -17,9 +17,10 @@ cat > "$PLIST_PATH" <<'PLIST_EOF'
     <string>computer.pigeons.daemon</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/bin/bash</string>
-        <string>-c</string>
-        <string>[BINARYPATH] roost --ssh-port [SSHPORT][RELAYARGS]</string>
+        <string>[BINARYPATH]</string>
+        <string>roost</string>
+        <string>--ssh-port</string>
+        <string>[SSHPORT]</string>[RELAYARGS]
     </array>
     <key>RunAtLoad</key>
     <true/>

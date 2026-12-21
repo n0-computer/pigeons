@@ -3,8 +3,11 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     process::Command,
+    str::FromStr,
 };
 
+use anyhow::{anyhow, bail};
+use iroh::RelayUrl;
 use tokio::fs;
 
 #[cfg(target_os = "linux")]
@@ -57,6 +60,10 @@ pub fn resolve_binary_path() -> anyhow::Result<PathBuf> {
         let path_str = resolved
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("binary path is not valid UTF-8: {resolved:?}"))?;
+        // A line break would end the heredoc of an install script.
+        if path_str.chars().any(char::is_control) {
+            bail!("binary path contains control characters: {resolved:?}");
+        }
 
         if !SENSIBLE_PREFIXES
             .iter()
@@ -81,7 +88,90 @@ pub trait Service {
     fn restart() -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
+/// Checks that all relay URLs are valid and contain no control characters.
+///
+/// # Errors
+///
+/// Returns an error for the first URL that does not parse or contains a
+/// control character (which `url::Url` strips during parsing).
+pub fn validate_relay_urls(urls: &[String]) -> anyhow::Result<()> {
+    for url in urls {
+        if url.chars().any(char::is_control) {
+            bail!("invalid relay URL '{url}': contains control characters");
+        }
+        RelayUrl::from_str(url).map_err(|err| anyhow!("invalid relay URL '{url}': {err}"))?;
+    }
+    Ok(())
+}
+
+/// Quotes and escapes an item for a systemd `ExecStart=` line.
+///
+/// Double quotes protect whitespace and punctuation; `\` and `"` are C-escaped
+/// and `%` is doubled to suppress specifier expansion. When `escape_dollar` is
+/// true (for arguments after the executable path), `$` is also doubled to
+/// suppress environment variable substitution; systemd does not expand `$` in
+/// the executable path itself.
+#[cfg(any(target_os = "linux", test))]
+fn systemd_quote(s: &str, escape_dollar: bool) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '%' => out.push_str("%%"),
+            '$' if escape_dollar => out.push_str("$$"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Quotes and escapes the executable path (arg 0) for a systemd `ExecStart=` line.
+#[cfg(any(target_os = "linux", test))]
+fn systemd_quote_exec_path(path: &str) -> String {
+    systemd_quote(path, false)
+}
+
+/// Formats relay URLs as `--relay-url` arguments for a systemd `ExecStart=` line.
+#[cfg(any(target_os = "linux", test))]
+fn systemd_relay_args(urls: &[String]) -> String {
+    urls.iter()
+        .map(|url| format!(" --relay-url {}", systemd_quote(url, true)))
+        .collect()
+}
+
+/// Escapes text for an XML element body (such as a launchd plist `<string>`).
+#[cfg(any(target_os = "macos", test))]
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Formats relay URLs as `<string>` entries for a launchd plist `ProgramArguments` array.
+#[cfg(any(target_os = "macos", test))]
+fn macos_relay_args(urls: &[String]) -> String {
+    urls.iter()
+        .map(|url| {
+            format!(
+                "\n        <string>--relay-url</string>\n        <string>{}</string>",
+                xml_escape(url)
+            )
+        })
+        .collect()
+}
+
 pub async fn install(service_params: ServiceParams) -> anyhow::Result<()> {
+    validate_relay_urls(&service_params.relay_url)?;
     tracing::info!(
         "installing service for os={}, ssh_port={}",
         env::consts::OS,
@@ -119,6 +209,73 @@ pub async fn restart() -> anyhow::Result<()> {
         #[cfg(target_os = "windows")]
         "windows" => WindowsService::restart().await,
         _ => anyhow::bail!("service mode is only supported on linux, macos, and windows"),
+    }
+}
+
+/// The run state of the pigeons service, as reported by the service manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceRunState {
+    /// The service is running.
+    Running,
+    /// The service is installed but not running.
+    NotRunning,
+    /// The service manager does not know the service.
+    NotInstalled,
+    /// The service manager could not be asked, or its answer was not understood.
+    Unknown,
+}
+
+/// Asks the platform's service manager whether the pigeons service is running.
+pub fn service_run_state() -> ServiceRunState {
+    let output = match env::consts::OS {
+        "linux" => Command::new("systemctl")
+            .args([
+                "show",
+                "--property=LoadState,ActiveState",
+                "pigeons.service",
+            ])
+            .output(),
+        "macos" => Command::new("launchctl")
+            .args(["print", "system/computer.pigeons.daemon"])
+            .output(),
+        #[cfg(target_os = "windows")]
+        "windows" => return WindowsService::run_state(),
+        _ => return ServiceRunState::Unknown,
+    };
+    match output {
+        Ok(output) => parse_run_state(
+            env::consts::OS,
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        ),
+        Err(err) => {
+            tracing::debug!("failed to query the service manager: {err}");
+            ServiceRunState::Unknown
+        }
+    }
+}
+
+/// Reads the run state from the output of the service manager query for `os`.
+fn parse_run_state(os: &str, stdout: &str, stderr: &str) -> ServiceRunState {
+    match os {
+        "linux" => {
+            // `systemctl show` prints one `Name=value` line per property.
+            let property = |name: &str| {
+                stdout
+                    .lines()
+                    .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            };
+            match (property("LoadState"), property("ActiveState")) {
+                (_, Some("active" | "reloading")) => ServiceRunState::Running,
+                (Some("not-found"), _) => ServiceRunState::NotInstalled,
+                (Some(_), Some(_)) => ServiceRunState::NotRunning,
+                _ => ServiceRunState::Unknown,
+            }
+        }
+        "macos" if stdout.contains("state = running") => ServiceRunState::Running,
+        "macos" if stdout.contains("state = ") => ServiceRunState::NotRunning,
+        "macos" if stderr.contains("Could not find service") => ServiceRunState::NotInstalled,
+        _ => ServiceRunState::Unknown,
     }
 }
 
@@ -168,5 +325,107 @@ pub fn service_log() -> anyhow::Result<()> {
             Ok(())
         }
         other => anyhow::bail!("service log is not supported on {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validate(url: &str) -> anyhow::Result<()> {
+        validate_relay_urls(&[url.to_string()])
+    }
+
+    #[test]
+    fn parse_run_state_reads_systemctl() {
+        let state = |load, active| {
+            parse_run_state(
+                "linux",
+                &format!("LoadState={load}\nActiveState={active}\n"),
+                "",
+            )
+        };
+
+        assert_eq!(state("loaded", "active"), ServiceRunState::Running);
+        assert_eq!(state("loaded", "inactive"), ServiceRunState::NotRunning);
+        assert_eq!(state("loaded", "failed"), ServiceRunState::NotRunning);
+        assert_eq!(
+            state("not-found", "inactive"),
+            ServiceRunState::NotInstalled
+        );
+        assert_eq!(
+            parse_run_state("linux", "", "Failed to connect to bus"),
+            ServiceRunState::Unknown
+        );
+    }
+
+    #[test]
+    fn parse_run_state_reads_launchctl() {
+        let running = "system/computer.pigeons.daemon = {\n\tstate = running\n}";
+        let stopped = "system/computer.pigeons.daemon = {\n\tstate = not running\n}";
+        let missing = "Could not find service \"computer.pigeons.daemon\" in domain for system";
+
+        assert_eq!(
+            parse_run_state("macos", running, ""),
+            ServiceRunState::Running
+        );
+        assert_eq!(
+            parse_run_state("macos", stopped, ""),
+            ServiceRunState::NotRunning
+        );
+        assert_eq!(
+            parse_run_state("macos", "", missing),
+            ServiceRunState::NotInstalled
+        );
+        assert_eq!(
+            parse_run_state("macos", "", "permission denied"),
+            ServiceRunState::Unknown
+        );
+    }
+
+    #[test]
+    fn validate_relay_urls_accepts_relay_urls() {
+        validate("https://ee92s2vncvnx9k0vd.euc1.relay.iroh-svc.com/").unwrap();
+        validate("https://relay.example.com:8443/path?x=1&y=2").unwrap();
+        validate("https://relay.example.com/%41").unwrap();
+    }
+
+    #[test]
+    fn validate_relay_urls_rejects_invalid_urls() {
+        let err = validate("not a url").unwrap_err().to_string();
+
+        assert!(err.contains("invalid relay URL"), "got: {err}");
+    }
+
+    #[test]
+    fn validate_relay_urls_rejects_control_characters() {
+        let err = validate("https://relay.example.com/\nUNIT_EOF")
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("control characters"), "got: {err}");
+    }
+
+    #[test]
+    fn systemd_relay_args_escapes_specifiers_env_and_quotes() {
+        let urls = vec!["https://relay.example.com/%41?a=1&b=$HOME".to_string()];
+        assert_eq!(
+            systemd_relay_args(&urls),
+            " --relay-url \"https://relay.example.com/%%41?a=1&b=$$HOME\""
+        );
+        assert_eq!(
+            systemd_quote_exec_path(r#"/opt/my $dir "a"\pigeons%1"#),
+            r#""/opt/my $dir \"a\"\\pigeons%%1""#
+        );
+    }
+
+    #[test]
+    fn macos_relay_args_escapes_xml() {
+        let urls = vec!["https://relay.example.com/?a=1&b=2".to_string()];
+        assert_eq!(
+            macos_relay_args(&urls),
+            "\n        <string>--relay-url</string>\n        <string>https://relay.example.com/?a=1&amp;b=2</string>"
+        );
+        assert_eq!(xml_escape("<a&b>"), "&lt;a&amp;b&gt;");
     }
 }
