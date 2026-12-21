@@ -335,7 +335,7 @@ mod tests {
     /// Once sshd has finished sending, the roost's send stream is already finished.
     /// If sshd then closes the socket while the client keeps uploading, the roost's
     /// local write fails; the roost must still drop/stop its receive stream so the
-    /// client sees the error instead of hanging until idle timeout.
+    /// client stops uploading and the session ends.
     #[tokio::test]
     async fn fly_session_ends_when_sshd_closes_after_finishing_its_reply() {
         let (close_tx, close_rx) = oneshot::channel();
@@ -375,7 +375,44 @@ mod tests {
         })
         .await;
 
-        assert!(result.is_err(), "expected upload into closed sshd to fail");
+        result.unwrap();
+        shut_down(conn, client, roost).await;
+    }
+
+    /// Checks that the client delivers all of sshd's reply when sshd closes during an upload.
+    #[tokio::test]
+    async fn fly_session_delivers_the_reply_when_sshd_closes_during_an_upload() {
+        const REPLY_LEN: usize = 512 * 1024;
+        let ssh_port = spawn_fake_sshd(|mut socket| async move {
+            let mut banner = [0u8; BANNER.len()];
+            socket.read_exact(&mut banner).await.unwrap();
+            socket.write_all(&vec![7u8; REPLY_LEN]).await.unwrap();
+            socket.shutdown().await.unwrap();
+            sleep(Duration::from_millis(500)).await;
+        })
+        .await;
+        let (roost, client) = start_roost_and_client(ssh_port).await;
+        let conn = connect(&client, &roost).await;
+        let local_read = BANNER.chain(io::repeat(0));
+        let (local_write, mut ssh_read) = io::duplex(64 * 1024);
+        let ssh = async {
+            // The reply waits in the client's buffer until sshd has closed.
+            sleep(Duration::from_secs(1)).await;
+            let mut reply = Vec::new();
+            ssh_read.read_to_end(&mut reply).await.unwrap();
+            reply.len()
+        };
+
+        let (result, reply_len) = within_timeout(async {
+            tokio::join!(
+                fly_session(&conn, local_read, local_write, HalfClose::Supported),
+                ssh,
+            )
+        })
+        .await;
+
+        assert_eq!(reply_len, REPLY_LEN);
+        result.unwrap();
         shut_down(conn, client, roost).await;
     }
 
