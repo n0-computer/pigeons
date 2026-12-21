@@ -60,6 +60,10 @@ pub fn resolve_binary_path() -> anyhow::Result<PathBuf> {
         let path_str = resolved
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("binary path is not valid UTF-8: {resolved:?}"))?;
+        // A line break would end the heredoc of an install script.
+        if path_str.chars().any(char::is_control) {
+            bail!("binary path contains control characters: {resolved:?}");
+        }
 
         if !SENSIBLE_PREFIXES
             .iter()
@@ -84,67 +88,86 @@ pub trait Service {
     fn restart() -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
-/// Checks that relay URLs are valid and can be embedded in a service definition.
-///
-/// The Linux and macOS install scripts put the URLs in double quotes into a
-/// `bash -c` command line inside a systemd unit or a launchd plist. Only
-/// characters that need no escaping in any of these layers are allowed.
+/// Checks that all relay URLs are valid and contain no control characters.
 ///
 /// # Errors
 ///
-/// Returns an error for the first URL that does not parse or that contains a
-/// character outside the allowed set.
+/// Returns an error for the first URL that does not parse or contains a
+/// control character (which `url::Url` strips during parsing).
 pub fn validate_relay_urls(urls: &[String]) -> anyhow::Result<()> {
     for url in urls {
-        RelayUrl::from_str(url).map_err(|err| anyhow!("invalid relay URL '{url}': {err}"))?;
-        if let Some(c) = url.chars().find(|c| !is_service_safe_url_char(*c)) {
-            bail!("relay URL '{url}' contains '{c}', which a service definition cannot hold");
+        if url.chars().any(char::is_control) {
+            bail!("invalid relay URL '{url}': contains control characters");
         }
+        RelayUrl::from_str(url).map_err(|err| anyhow!("invalid relay URL '{url}': {err}"))?;
     }
     Ok(())
 }
 
-/// Returns true for URL characters that need no escaping in double quotes, systemd or XML.
-fn is_service_safe_url_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "-._~:/?#[]@!*+,=".contains(c)
+/// Quotes and escapes an item for a systemd `ExecStart=` line.
+///
+/// Double quotes protect whitespace and punctuation; `\` and `"` are C-escaped
+/// and `%` is doubled to suppress specifier expansion. When `escape_dollar` is
+/// true (for arguments after the executable path), `$` is also doubled to
+/// suppress environment variable substitution; systemd does not expand `$` in
+/// the executable path itself.
+#[cfg(any(target_os = "linux", test))]
+fn systemd_quote(s: &str, escape_dollar: bool) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '%' => out.push_str("%%"),
+            '$' if escape_dollar => out.push_str("$$"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
-/// Formats relay URLs as `--relay-url` arguments for a `bash -c` command line.
-///
-/// Each URL is put in double quotes, so the shell takes characters such as `?`
-/// and `*` literally. The URLs must have passed [`validate_relay_urls`], which
-/// rejects the characters that double quotes do not protect.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn service_relay_args(urls: &[String]) -> String {
+/// Quotes and escapes the executable path (arg 0) for a systemd `ExecStart=` line.
+#[cfg(any(target_os = "linux", test))]
+fn systemd_quote_exec_path(path: &str) -> String {
+    systemd_quote(path, false)
+}
+
+/// Formats relay URLs as `--relay-url` arguments for a systemd `ExecStart=` line.
+#[cfg(any(target_os = "linux", test))]
+fn systemd_relay_args(urls: &[String]) -> String {
     urls.iter()
-        .map(|url| format!(" --relay-url \"{url}\""))
+        .map(|url| format!(" --relay-url {}", systemd_quote(url, true)))
         .collect()
 }
 
-/// Replaces the `[KEY]` placeholders of an install script template in one pass.
-///
-/// Inserted values are not searched for placeholders again, so a relay URL that
-/// contains `[BINARYPATH]` stays as it is.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
-fn fill_template(template: &str, values: &[(&str, &str)]) -> String {
-    let mut filled = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(start) = rest.find('[') {
-        filled.push_str(&rest[..start]);
-        rest = &rest[start..];
-        match values.iter().find(|(key, _)| rest.starts_with(key)) {
-            Some((key, value)) => {
-                filled.push_str(value);
-                rest = &rest[key.len()..];
-            }
-            None => {
-                filled.push('[');
-                rest = &rest[1..];
-            }
+/// Escapes text for an XML element body (such as a launchd plist `<string>`).
+#[cfg(any(target_os = "macos", test))]
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
         }
     }
-    filled.push_str(rest);
-    filled
+    out
+}
+
+/// Formats relay URLs as `<string>` entries for a launchd plist `ProgramArguments` array.
+#[cfg(any(target_os = "macos", test))]
+fn macos_relay_args(urls: &[String]) -> String {
+    urls.iter()
+        .map(|url| {
+            format!(
+                "\n        <string>--relay-url</string>\n        <string>{}</string>",
+                xml_escape(url)
+            )
+        })
+        .collect()
 }
 
 pub async fn install(service_params: ServiceParams) -> anyhow::Result<()> {
@@ -307,9 +330,6 @@ pub fn service_log() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    use std::fs;
-
     use super::*;
 
     fn validate(url: &str) -> anyhow::Result<()> {
@@ -366,7 +386,8 @@ mod tests {
     #[test]
     fn validate_relay_urls_accepts_relay_urls() {
         validate("https://ee92s2vncvnx9k0vd.euc1.relay.iroh-svc.com/").unwrap();
-        validate("https://relay.example.com:8443/path?x=1").unwrap();
+        validate("https://relay.example.com:8443/path?x=1&y=2").unwrap();
+        validate("https://relay.example.com/%41").unwrap();
     }
 
     #[test]
@@ -376,67 +397,35 @@ mod tests {
         assert!(err.contains("invalid relay URL"), "got: {err}");
     }
 
-    /// Checks that characters which would break a service definition are rejected.
-    ///
-    /// A quote or an ampersand would break the unit or the plist. A semicolon
-    /// would end the `bash -c` command and start another one.
     #[test]
-    fn validate_relay_urls_rejects_characters_the_service_cannot_hold() {
-        for url in [
-            "https://relay.example.com/?a='b",
-            "https://relay.example.com/?a=1&b=2",
-            "https://relay.example.com/%41",
-            "https://relay.example.com/$HOME",
-            "https://relay.example.com/a;reboot",
-        ] {
-            let err = validate(url).unwrap_err().to_string();
-            assert!(err.contains("service definition"), "{url}: {err}");
-        }
+    fn validate_relay_urls_rejects_control_characters() {
+        let err = validate("https://relay.example.com/\nUNIT_EOF")
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("control characters"), "got: {err}");
     }
 
-    /// Checks that a placeholder inside an inserted value is not replaced again.
     #[test]
-    fn fill_template_does_not_fill_inserted_values() {
-        let template = "[BINARYPATH] roost --ssh-port [SSHPORT][RELAYARGS] [UNKNOWN]";
-        let values = [
-            ("[SSHPORT]", "22"),
-            (
-                "[RELAYARGS]",
-                " --relay-url \"https://relay.example.com/[BINARYPATH]\"",
-            ),
-            ("[BINARYPATH]", "/usr/bin/pigeons"),
-        ];
-
+    fn systemd_relay_args_escapes_specifiers_env_and_quotes() {
+        let urls = vec!["https://relay.example.com/%41?a=1&b=$HOME".to_string()];
         assert_eq!(
-            fill_template(template, &values),
-            "/usr/bin/pigeons roost --ssh-port 22 \
-             --relay-url \"https://relay.example.com/[BINARYPATH]\" [UNKNOWN]"
+            systemd_relay_args(&urls),
+            " --relay-url \"https://relay.example.com/%%41?a=1&b=$$HOME\""
+        );
+        assert_eq!(
+            systemd_quote_exec_path(r#"/opt/my $dir "a"\pigeons%1"#),
+            r#""/opt/my $dir \"a\"\\pigeons%%1""#
         );
     }
 
-    /// Checks that relay URLs reach the roost unchanged through `bash -c`.
-    ///
-    /// The working directory holds a file that the URL matches as a glob pattern.
-    /// Unquoted, bash would replace the URL with the file name.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn service_relay_args_survive_the_shell() {
-        let urls = vec!["https://relay.example.com/*".to_string()];
-        validate_relay_urls(&urls).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("https:/relay.example.com")).unwrap();
-        fs::write(dir.path().join("https:/relay.example.com/file"), "").unwrap();
-
-        let output = Command::new("bash")
-            .arg("-c")
-            .arg(format!("printf '%s\\n'{}", service_relay_args(&urls)))
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
-
+    fn macos_relay_args_escapes_xml() {
+        let urls = vec!["https://relay.example.com/?a=1&b=2".to_string()];
         assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            "--relay-url\nhttps://relay.example.com/*\n"
+            macos_relay_args(&urls),
+            "\n        <string>--relay-url</string>\n        <string>https://relay.example.com/?a=1&amp;b=2</string>"
         );
+        assert_eq!(xml_escape("<a&b>"), "&lt;a&amp;b&gt;");
     }
 }

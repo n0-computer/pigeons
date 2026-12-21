@@ -4,7 +4,7 @@ use tempfile::TempPath;
 
 use crate::{
     Service, ServiceParams,
-    service::{fill_template, service_relay_args},
+    service::{macos_relay_args, xml_escape},
 };
 
 #[cfg(target_os = "macos")]
@@ -77,7 +77,7 @@ impl MacosService {
     fn init_install_script(service_params: ServiceParams) -> anyhow::Result<TempPath> {
         use std::io::Write as _;
 
-        let relay_args = service_relay_args(&service_params.relay_url);
+        let relay_args = macos_relay_args(&service_params.relay_url);
         let binary_path = service_params
             .binary_path
             .to_str()
@@ -87,14 +87,12 @@ impl MacosService {
             .prefix("pigeons_install-")
             .suffix(".sh")
             .tempfile_in("/tmp")?;
-        let script = fill_template(
-            Self::INSTALL_SH_BYTES,
-            &[
-                ("[SSHPORT]", &service_params.ssh_port.to_string()),
-                ("[RELAYARGS]", &relay_args),
-                ("[BINARYPATH]", binary_path),
-            ],
-        );
+        // Replace `[RELAYARGS]` last so relay URLs containing other placeholders
+        // are not substituted.
+        let script = Self::INSTALL_SH_BYTES
+            .replace("[SSHPORT]", &service_params.ssh_port.to_string())
+            .replace("[BINARYPATH]", &xml_escape(binary_path))
+            .replace("[RELAYARGS]", &relay_args);
         temp_sh.write_all(script.as_bytes())?;
         // The file is deleted when the returned path is dropped, after the
         // script has run.

@@ -26,7 +26,7 @@ impl ProtocolHandler for PigeonsProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let endpoint_id = connection.remote_id();
 
-        let (mut iroh_send, mut iroh_recv) = match connection.accept_bi().await {
+        let (mut iroh_send, iroh_recv) = match connection.accept_bi().await {
             Ok(streams) => streams,
             Err(e) => {
                 error!("pigeon dropped its message: {e}");
@@ -45,12 +45,12 @@ impl ProtocolHandler for PigeonsProtocol {
         info!("delivering to local sshd on port {}", self.ssh_port);
         ssh_stream.set_nodelay(true).ok();
 
-        let (mut local_read, mut local_write) = ssh_stream.into_split();
+        let (local_read, local_write) = ssh_stream.into_split();
         if let Err(err) = bridge_streams(
-            &mut local_read,
-            &mut local_write,
+            local_read,
+            local_write,
             &mut iroh_send,
-            &mut iroh_recv,
+            iroh_recv,
             HalfClose::Supported,
         )
         .await
@@ -58,9 +58,6 @@ impl ProtocolHandler for PigeonsProtocol {
             debug!("pigeon from {endpoint_id}: stream ended with error: {err}");
         }
         info!("pigeon from {endpoint_id} returned home");
-        // Closes the socket, so sshd sees the end of the session now rather
-        // than when the client closes the connection.
-        drop((local_read, local_write));
 
         // The client closes the connection once it has read everything.
         // Returning earlier drops the connection, which closes it and discards
@@ -204,12 +201,12 @@ mod tests {
         // only the reset can end the session.
         let (local, mut ssh_client) = io::duplex(64 * 1024);
         ssh_client.write_all(BANNER).await.unwrap();
-        let (mut local_read, mut local_write) = io::split(local);
+        let (local_read, local_write) = io::split(local);
 
         let result = within_timeout(fly_session(
             &conn,
-            &mut local_read,
-            &mut local_write,
+            local_read,
+            local_write,
             HalfClose::Supported,
         ))
         .await;
@@ -237,13 +234,13 @@ mod tests {
         .await;
         let (roost, client) = start_roost_and_client(ssh_port).await;
         let conn = connect(&client, &roost).await;
-        let mut local_read = BANNER.chain(io::repeat(0));
-        let mut local_write = io::sink();
+        let local_read = BANNER.chain(io::repeat(0));
+        let local_write = io::sink();
 
         within_timeout(fly_session(
             &conn,
-            &mut local_read,
-            &mut local_write,
+            local_read,
+            local_write,
             HalfClose::Unsupported,
         ))
         .await
@@ -273,12 +270,12 @@ mod tests {
             .await
             .unwrap();
         ssh_client.shutdown().await.unwrap();
-        let (mut local_read, mut local_write) = io::split(local);
+        let (local_read, local_write) = io::split(local);
 
         within_timeout(fly_session(
             &conn,
-            &mut local_read,
-            &mut local_write,
+            local_read,
+            local_write,
             HalfClose::Supported,
         ))
         .await
@@ -309,7 +306,7 @@ mod tests {
         let (roost, client) = start_roost_and_client(ssh_port).await;
         let conn = connect(&client, &roost).await;
         let (local, mut ssh_client) = io::duplex(64 * 1024);
-        let (mut local_read, mut local_write) = io::split(local);
+        let (local_read, local_write) = io::split(local);
         let ssh = async {
             ssh_client.write_all(BANNER).await.unwrap();
             let mut reply = Vec::new();
@@ -322,12 +319,7 @@ mod tests {
 
         let (result, ()) = within_timeout(async {
             tokio::join!(
-                fly_session(
-                    &conn,
-                    &mut local_read,
-                    &mut local_write,
-                    HalfClose::Supported,
-                ),
+                fly_session(&conn, local_read, local_write, HalfClose::Supported),
                 ssh,
             )
         })
@@ -335,6 +327,92 @@ mod tests {
 
         result.unwrap();
         assert_eq!(request_rx.await.unwrap(), REQUEST);
+        shut_down(conn, client, roost).await;
+    }
+
+    /// Checks that a TCP session ends promptly when sshd closes after finishing its reply.
+    ///
+    /// Once sshd has finished sending, the roost's send stream is already finished.
+    /// If sshd then closes the socket while the client keeps uploading, the roost's
+    /// local write fails; the roost must still drop/stop its receive stream so the
+    /// client stops uploading and the session ends.
+    #[tokio::test]
+    async fn fly_session_ends_when_sshd_closes_after_finishing_its_reply() {
+        let (close_tx, close_rx) = oneshot::channel();
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let ssh_port = spawn_fake_sshd(|mut socket| async move {
+            let mut banner = [0u8; BANNER.len()];
+            socket.read_exact(&mut banner).await.unwrap();
+            socket.write_all(REPLY).await.unwrap();
+            // Half-close first so the roost cleanly finishes its send stream.
+            socket.shutdown().await.unwrap();
+            close_rx.await.unwrap();
+            drop(socket);
+            closed_tx.send(()).unwrap();
+        })
+        .await;
+        let (roost, client) = start_roost_and_client(ssh_port).await;
+        let conn = connect(&client, &roost).await;
+        let (local, mut ssh_client) = io::duplex(64 * 1024);
+        let (local_read, local_write) = io::split(local);
+        let ssh = async {
+            ssh_client.write_all(BANNER).await.unwrap();
+            let mut reply = Vec::new();
+            ssh_client.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, REPLY);
+            // The roost has finished its send stream; now let sshd close the socket.
+            close_tx.send(()).unwrap();
+            closed_rx.await.unwrap();
+            // Keep uploading into the now-closed sshd socket until the session ends.
+            io::copy(&mut io::repeat(0), &mut ssh_client).await.ok();
+        };
+
+        let (result, ()) = within_timeout(async {
+            tokio::join!(
+                fly_session(&conn, local_read, local_write, HalfClose::Supported),
+                ssh,
+            )
+        })
+        .await;
+
+        result.unwrap();
+        shut_down(conn, client, roost).await;
+    }
+
+    /// Checks that the client delivers all of sshd's reply when sshd closes during an upload.
+    #[tokio::test]
+    async fn fly_session_delivers_the_reply_when_sshd_closes_during_an_upload() {
+        const REPLY_LEN: usize = 512 * 1024;
+        let ssh_port = spawn_fake_sshd(|mut socket| async move {
+            let mut banner = [0u8; BANNER.len()];
+            socket.read_exact(&mut banner).await.unwrap();
+            socket.write_all(&vec![7u8; REPLY_LEN]).await.unwrap();
+            socket.shutdown().await.unwrap();
+            sleep(Duration::from_millis(500)).await;
+        })
+        .await;
+        let (roost, client) = start_roost_and_client(ssh_port).await;
+        let conn = connect(&client, &roost).await;
+        let local_read = BANNER.chain(io::repeat(0));
+        let (local_write, mut ssh_read) = io::duplex(64 * 1024);
+        let ssh = async {
+            // The reply waits in the client's buffer until sshd has closed.
+            sleep(Duration::from_secs(1)).await;
+            let mut reply = Vec::new();
+            ssh_read.read_to_end(&mut reply).await.unwrap();
+            reply.len()
+        };
+
+        let (result, reply_len) = within_timeout(async {
+            tokio::join!(
+                fly_session(&conn, local_read, local_write, HalfClose::Supported),
+                ssh,
+            )
+        })
+        .await;
+
+        assert_eq!(reply_len, REPLY_LEN);
+        result.unwrap();
         shut_down(conn, client, roost).await;
     }
 
