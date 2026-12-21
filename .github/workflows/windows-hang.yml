@@ -1,0 +1,49 @@
+name: windows-hang
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  RUST_BACKTRACE: 1
+  RUSTFLAGS: -Dwarnings
+  IROH_FORCE_STAGING_RELAYS: "1"
+
+jobs:
+  probe:
+    name: ${{ matrix.experiment.name }} (${{ matrix.replica }})
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        replica: [1, 2]
+        experiment:
+          - name: all
+            args: ""
+          - name: skip-wmi
+            args: "--skip config_path_for_user_lands_in_that_users_home"
+          - name: skip-new-tests
+            args: "--skip fly_session_delivers_the_reply_when_sshd_closes_during_an_upload --skip fly_session_ends_when_sshd_closes_after_finishing_its_reply"
+          - name: serial
+            args: "--test-threads=1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      - uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: probe
+        shell: pwsh
+        env:
+          EXPERIMENT: ${{ matrix.experiment.name }}
+          TEST_ARGS: ${{ matrix.experiment.args }}
+          RUNS: "10"
+        run: ./.github/windows-hang-probe.ps1
