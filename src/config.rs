@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::env;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -121,20 +123,6 @@ impl Config {
         let dirs = Daemon::new(NAME).dirs(scope)?;
         Ok(dirs.config.join(CONFIG_FILE))
     }
-
-    /// Returns the path of the config of the user with home directory `home`.
-    ///
-    /// n0-daemon knows only the directories of the user running, so this
-    /// repeats its default. The environment of another user is unknown.
-    #[cfg(unix)]
-    fn config_path_in(home: &Path) -> PathBuf {
-        let config = if cfg!(target_os = "macos") {
-            "Library/Application Support"
-        } else {
-            ".config"
-        };
-        home.join(config).join(NAME).join(CONFIG_FILE)
-    }
 }
 
 /// Copies the installing user's telemetry choice into the machine-wide config
@@ -171,7 +159,7 @@ async fn publish_telemetry_choice_to(system_path: &Path, choice: Option<bool>) -
 /// Windows elevation keeps the same account, so its own config is the right one.
 async fn installing_user_telemetry_choice() -> Option<bool> {
     #[cfg(unix)]
-    let path = match std::env::var("SUDO_USER") {
+    let path = match env::var("SUDO_USER") {
         Ok(user) => config_path_for_user(&user)?,
         Err(_) => Config::config_path().ok()?,
     };
@@ -184,7 +172,8 @@ async fn installing_user_telemetry_choice() -> Option<bool> {
 #[cfg(unix)]
 fn config_path_for_user(user: &str) -> Option<PathBuf> {
     let home = homedir::home(user).ok()??;
-    Some(Config::config_path_in(&home))
+    let dirs = Daemon::new(NAME).user_dirs_in(&home).ok()?;
+    Some(dirs.config.join(CONFIG_FILE))
 }
 
 #[cfg(test)]
@@ -270,19 +259,6 @@ mod tests {
         let home = homedir::my_home().unwrap().unwrap();
         assert!(path.starts_with(&home), "{path:?} is not under {home:?}");
         assert!(path.ends_with("pigeons/config.toml"), "{path:?}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn config_path_in_a_home_matches_the_user_config_dir() {
-        let path = Config::config_path_in(Path::new("/home/pigeon"));
-
-        let expected = if cfg!(target_os = "macos") {
-            "/home/pigeon/Library/Application Support/pigeons/config.toml"
-        } else {
-            "/home/pigeon/.config/pigeons/config.toml"
-        };
-        assert_eq!(path, Path::new(expected));
     }
 
     #[tokio::test]

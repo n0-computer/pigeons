@@ -430,8 +430,9 @@ async fn run_service_command(op: DaemonCommand<ServiceInstallArgs>) -> anyhow::R
 
 /// The hooks of the roost service.
 ///
-/// They add the roost ID to the status, carry the telemetry choice over to a
-/// system install, and remove what the service of pigeons 0.2 left.
+/// They add the roost ID to the status, and carry the telemetry choice over to
+/// a system install. For a manual system install, they name the config file
+/// for the choice. They also remove what the service of pigeons 0.2 left.
 struct RoostHooks {
     runtime: Handle,
 }
@@ -449,6 +450,21 @@ impl Hooks for RoostHooks {
             ],
             None => vec![("Roost ID".into(), "not published yet".into())],
         }
+    }
+
+    // The commands of a manual install cannot carry the telemetry choice over.
+    fn plan_notes(&self, plan: &Plan) -> Vec<String> {
+        if !plan.is_manual_install() || plan.scope() != Scope::System {
+            return Vec::new();
+        }
+        let Ok(path) = Config::system_config_path() else {
+            return Vec::new();
+        };
+        vec![format!(
+            "The service reads its telemetry choice from {}. To turn anonymous metrics on, \
+             add the line telemetry_enabled = true there.",
+            path.display()
+        )]
     }
 
     // The new service reads its config once, at start.
