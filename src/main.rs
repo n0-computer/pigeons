@@ -232,8 +232,8 @@ async fn ask_about_telemetry_once() {
     }
 }
 
-/// Carries the installing user's telemetry choice over to the service, which
-/// reads root's config rather than theirs. A failure here leaves the service
+/// Copies the installing user's telemetry choice to the service, which reads
+/// root's config rather than theirs. A failure here leaves the service
 /// opted out, which is not worth failing a successful install over.
 async fn report_service_telemetry() {
     let enabled = match publish_telemetry_choice_for_service().await {
@@ -430,8 +430,8 @@ async fn run_service_command(op: DaemonCommand<ServiceInstallArgs>) -> anyhow::R
 
 /// The hooks of the roost service.
 ///
-/// They add the roost ID to the status, and carry the telemetry choice over to
-/// a system install. For a manual system install, they name the config file
+/// They add the roost ID to the status, and copy the telemetry choice to a
+/// system install. For a manual system install, they name the config file
 /// for the choice. They also remove what the service of pigeons 0.2 left.
 struct RoostHooks {
     runtime: Handle,
@@ -452,7 +452,7 @@ impl Hooks for RoostHooks {
         }
     }
 
-    // The commands of a manual install cannot carry the telemetry choice over.
+    // The commands of a manual install cannot copy the telemetry choice to the service.
     fn plan_notes(&self, plan: &Plan) -> Vec<String> {
         if !plan.is_manual_install() || plan.scope() != Scope::System {
             return Vec::new();
