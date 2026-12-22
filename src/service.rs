@@ -34,7 +34,8 @@ pub(crate) fn roost_service(args: impl IntoIterator<Item = String>) -> Daemon {
         .default_scope(Scope::System)
         .after("sshd")
         .windows_firewall(true)
-        // Every service pigeons 0.2 and older installed passes --ssh-port.
+        // Every service pigeons 0.2 and older installed passes --ssh-port. Remove
+        // the marker a few releases after the switch to n0-daemon.
         .legacy_marker("--ssh-port")
         .arg("roost")
         .args(args)
@@ -65,6 +66,7 @@ pub(crate) fn service_endpoint_id(dirs: &Dirs) -> Option<EndpointId> {
 /// Removes the endpoint ID file the service of pigeons 0.2 and older left next to its config.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn remove_legacy_files(_plan: &Plan) {
+    // Remove this a few releases after the switch to n0-daemon.
     remove_legacy_file(&Path::new(LEGACY_DIR).join(ENDPOINT_ID_FILE));
 }
 
@@ -73,6 +75,7 @@ pub(crate) fn remove_legacy_files(_plan: &Plan) {
 /// pigeons 0.2 kept it in `/etc/pigeons` on macOS too.
 #[cfg(target_os = "macos")]
 pub(crate) fn move_legacy_config() {
+    // Remove this a few releases after the switch to n0-daemon.
     let old = Path::new(LEGACY_DIR).join(CONFIG_FILE);
     if old.exists()
         && let Ok(new) = Config::system_config_path()
@@ -92,6 +95,7 @@ pub(crate) fn move_legacy_config() {
 /// Removes the endpoint ID file the service of pigeons 0.2 and older left, and its directory.
 #[cfg(target_os = "macos")]
 pub(crate) fn remove_legacy_files(_plan: &Plan) {
+    // Remove this a few releases after the switch to n0-daemon.
     let legacy = Path::new(LEGACY_DIR);
     remove_legacy_file(&legacy.join(ENDPOINT_ID_FILE));
     // The directory is left alone if anything else is in it.
@@ -104,6 +108,7 @@ pub(crate) fn remove_legacy_files(_plan: &Plan) {
 /// allow the copy.
 #[cfg(windows)]
 pub(crate) fn remove_legacy_files(plan: &Plan) {
+    // Remove this a few releases after the switch to n0-daemon.
     let binary = plan.paths().dirs.data.join("pigeons.exe");
     let had_binary = binary.exists();
     remove_legacy_file(&binary);
