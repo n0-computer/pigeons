@@ -26,7 +26,9 @@ chmod +x "$bin_name"
 dest=/usr/local/bin
 if [ ! -w "$dest" ]; then
     echo "Installing to $dest (requires sudo)"
-    sudo mv "$bin_name" "$dest/$bin_name"
+    # The copy belongs to root, so a system service can run it where it is.
+    sudo install -m 0755 "$bin_name" "$dest/$bin_name"
+    rm "$bin_name"
 else
     mv "$bin_name" "$dest/$bin_name"
 fi
