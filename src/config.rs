@@ -4,6 +4,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
+use n0_daemon::{Daemon, Scope};
 use serde::{Deserialize, Serialize};
 use tokio::{
     fs::{self, File},
@@ -101,26 +102,23 @@ impl Config {
     }
 
     pub fn config_path() -> Result<PathBuf> {
-        let config_dir = dirs::config_dir()
-            .context("can't figure out config dir on this system")?
-            .join("pigeons");
-        Ok(config_dir.join("config.toml"))
+        Self::path_in(Scope::User)
     }
 
-    /// Path of the machine-wide config, alongside the endpoint ID the roost
-    /// publishes there.
+    /// Path of the machine-wide config.
     pub fn system_config_path() -> Result<PathBuf> {
-        let dir = match env::consts::OS {
-            "linux" | "macos" => Path::new("/etc/pigeons"),
-            "windows" => Path::new("C:\\ProgramData\\pigeons"),
-            other => anyhow::bail!("no machine-wide config location on {other}"),
-        };
-        Ok(dir.join("config.toml"))
+        Self::path_in(Scope::System)
+    }
+
+    /// Path of the config in the config directory n0-daemon gives the service in `scope`.
+    fn path_in(scope: Scope) -> Result<PathBuf> {
+        let dirs = Daemon::new("pigeons").dirs(scope)?;
+        Ok(dirs.config.join("config.toml"))
     }
 
     /// Path of the per-user config under `home`, for reading the config of a
-    /// user other than the one running. Assumes the default layout `dirs`
-    /// reports, which is all we can know about another account.
+    /// user other than the one running. The environment of another account is
+    /// unknown, so this assumes the default user config directory.
     fn config_path_in(home: &Path) -> PathBuf {
         let relative = match env::consts::OS {
             "macos" => "Library/Application Support/pigeons/config.toml",
@@ -264,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn config_path_in_a_home_matches_the_platform_layout() {
+    fn config_path_in_a_home_matches_the_user_config_dir() {
         let path = Config::config_path_in(Path::new("/home/pigeon"));
 
         let expected = match env::consts::OS {

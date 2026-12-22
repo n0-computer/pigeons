@@ -1,21 +1,26 @@
+mod service;
+
 use std::{
     io::{self, IsTerminal},
-    path::Path,
+    process,
     str::FromStr,
 };
 
 use clap::{ArgAction, Args, Parser, Subcommand};
 use iroh::{EndpointId, RelayUrl};
 use iroh_pigeons::{
-    Config, RoostConfig, ServiceParams, ServiceRunState, Tunnel, add_tunnel_host, home_ssh_dir,
-    install_service, list_tunnel_hosts, publish_telemetry_choice_for_service, remove_tunnel_host,
-    resolve_binary_path, restart_service, service_endpoint_id, service_log, service_run_state,
-    uninstall_service, validate_relay_urls,
+    Config, RoostConfig, Tunnel, add_tunnel_host, home_ssh_dir, list_tunnel_hosts,
+    publish_telemetry_choice_for_service, remove_tunnel_host,
 };
+use n0_daemon::{Action, DaemonCommand, DaemonCtx, Hooks, Plan, Scope, Status};
 use tokio::{
-    fs,
     io::{self as async_io, AsyncBufRead, AsyncBufReadExt, BufReader},
-    signal,
+    runtime::Handle,
+    signal, task,
+};
+
+use crate::service::{
+    publish_endpoint_id, remove_legacy_files, roost_service, service_endpoint_id,
 };
 
 const RELAY_URL_HELP: &str = "use this relay server, replacing the defaults (repeatable)";
@@ -59,10 +64,10 @@ pub enum Cmd {
     List,
     /// Forget a pigeon route (remove an SSH config entry)
     Remove(RemoveArgs),
-    /// Coop management: install or uninstall pigeons as a system service
+    /// Coop management: install or uninstall pigeons as a service
     Service {
         #[command(subcommand)]
-        op: ServiceCmd,
+        op: DaemonCommand<ServiceInstallArgs>,
     },
     /// Print the version number
     Version,
@@ -70,24 +75,28 @@ pub enum Cmd {
     Paths,
 }
 
-#[derive(Subcommand, Clone, Debug)]
-pub enum ServiceCmd {
-    /// Build a permanent coop (install as system service)
-    Install {
-        #[arg(long, default_value = "22")]
-        ssh_port: u16,
+#[derive(Args, Clone, Debug)]
+pub struct ServiceInstallArgs {
+    /// Which port your local sshd is nesting on
+    #[arg(long, default_value = "22")]
+    pub ssh_port: u16,
 
-        #[arg(long, value_name = "URL", help = RELAY_URL_HELP, action = ArgAction::Append)]
-        relay_url: Vec<String>,
-    },
-    /// Tear down the coop (uninstall system service)
-    Uninstall,
-    /// Restart the running service
-    Restart,
-    /// Show service status
-    Status,
-    /// Show service logs
-    Log,
+    #[arg(long, value_name = "URL", help = RELAY_URL_HELP, action = ArgAction::Append)]
+    pub relay_url: Vec<RelayUrl>,
+}
+
+impl ServiceInstallArgs {
+    /// Returns the arguments the service passes to `pigeons roost`.
+    fn roost_args(&self) -> Vec<String> {
+        let relay_args = self
+            .relay_url
+            .iter()
+            .flat_map(|url| ["--relay-url".to_string(), url.to_string()]);
+        ["--ssh-port".to_string(), self.ssh_port.to_string()]
+            .into_iter()
+            .chain(relay_args)
+            .collect()
+    }
 }
 
 #[derive(Args, Clone, Debug)]
@@ -101,7 +110,7 @@ pub struct RoostArgs {
     pub ephemeral: bool,
 
     #[arg(long, value_name = "URL", help = RELAY_URL_HELP, action = ArgAction::Append)]
-    pub relay_url: Vec<String>,
+    pub relay_url: Vec<RelayUrl>,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -143,16 +152,17 @@ fn should_ask_about_telemetry(cmd: &Cmd) -> bool {
         // `fly --stdio` is ssh's ProxyCommand: a prompt would corrupt the tunnel.
         Cmd::Fly(args) => !args.stdio,
         Cmd::Roost(_) | Cmd::Add(_) => true,
+        // `service install --manual` only prints commands.
         Cmd::Service {
-            op: ServiceCmd::Install { .. },
-        } => true,
+            op: op @ DaemonCommand::Install { .. },
+        } => !op.is_read_only(),
         _ => false,
     };
 
     // An elevated run would write the answer into root's config, and the
     // unelevated half of `service install` has already asked by then.
     setup_command
-        && !self_runas::is_elevated()
+        && !n0_daemon::is_elevated()
         && io::stdin().is_terminal()
         && io::stderr().is_terminal()
 }
@@ -181,10 +191,7 @@ async fn read_yes_no<R: AsyncBufRead + Unpin>(
 /// Asks about telemetry the first time someone sets pigeons up. Both answers
 /// are recorded, which is what makes it a one-time question. Failures are
 /// swallowed: a preference we cannot record must not stop the command itself.
-async fn ask_about_telemetry_once(cmd: &Cmd) {
-    if !should_ask_about_telemetry(cmd) {
-        return;
-    }
+async fn ask_about_telemetry_once() {
     let Ok(config_path) = Config::config_path() else {
         return;
     };
@@ -259,55 +266,17 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
-    ask_about_telemetry_once(&cli.cmd).await;
+    let should_ask = should_ask_about_telemetry(&cli.cmd);
+    // A roost asks once it knows it is not the service. At sign-in, Windows starts
+    // a user service in a console window, with no sign that it is the service.
+    if should_ask && !matches!(cli.cmd, Cmd::Roost(_)) {
+        ask_about_telemetry_once().await;
+    }
 
     match cli.cmd {
         Cmd::Roost(args) => {
-            let ssh_dir = home_ssh_dir()?;
-            let mut builder = if args.ephemeral {
-                Tunnel::builder_ephemeral().await?
-            } else {
-                Tunnel::builder_from_ssh_dir(ssh_dir).await?
-            };
-            builder.roost = Some(RoostConfig {
-                ssh_port: args.ssh_port,
-            });
-            for url in &args.relay_url {
-                builder.relay_urls.push(
-                    RelayUrl::from_str(url)
-                        .map_err(|e| anyhow::anyhow!("invalid relay URL '{url}': {e}"))?,
-                );
-            }
-            let tunnel = builder.build().await?;
-            tunnel
-                .clone()
-                .close_after(async move {
-                    let id = tunnel.endpoint().id();
-
-                    // If running as root (service mode), publish the endpoint ID
-                    // so unprivileged users can read it via 'pigeons service status'.
-                    // An ephemeral roost is never the service, and publishing its
-                    // throwaway ID would replace the service's.
-                    if self_runas::is_elevated() && !args.ephemeral {
-                        let dir = Path::new("/etc/pigeons");
-                        fs::create_dir_all(dir).await?;
-                        fs::write(dir.join("endpoint_id"), id.to_string().as_bytes()).await?;
-                        // world-readable
-                        #[cfg(unix)]
-                        {
-                            use std::{fs::Permissions, os::unix::fs::PermissionsExt};
-                            fs::set_permissions(
-                                dir.join("endpoint_id"),
-                                Permissions::from_mode(0o644),
-                            )
-                            .await?;
-                        }
-                    }
-
-                    println!("roost is running! id: {}", id);
-                    signal::ctrl_c().await?;
-                    Ok(())
-                })
+            roost_service([])
+                .serve(move |ctx| run_roost(args, ctx, should_ask))
                 .await
         }
         Cmd::Fly(args) => {
@@ -403,96 +372,98 @@ async fn main() -> anyhow::Result<()> {
             println!("ssh private key: {priv_key:?}");
             Ok(())
         }
-        Cmd::Service { op } => {
-            match op {
-                ServiceCmd::Install {
-                    ssh_port,
-                    relay_url,
-                } => {
-                    // Resolve and validate the binary path and relay URLs
-                    // *before* elevating, so the user sees any error in their
-                    // own terminal.
-                    let binary_path = resolve_binary_path()?;
-                    validate_relay_urls(&relay_url)?;
+        Cmd::Service { op } => run_service_command(op).await,
+    }
+}
 
-                    if !self_runas::is_elevated() {
-                        self_runas::admin()?;
-                        return Ok(());
-                    }
-
-                    install_service(ServiceParams {
-                        ssh_port,
-                        relay_url,
-                        binary_path,
-                    })
-                    .await?;
-                    println!("Pigeons service installed.");
-                    report_service_telemetry().await;
-                    Ok(())
-                }
-                ServiceCmd::Uninstall => {
-                    if !self_runas::is_elevated() {
-                        self_runas::admin()?;
-                        return Ok(());
-                    }
-
-                    uninstall_service().await?;
-                    println!("Pigeons service uninstalled.");
-                    Ok(())
-                }
-                ServiceCmd::Restart => {
-                    if !self_runas::is_elevated() {
-                        self_runas::admin()?;
-                        return Ok(());
-                    }
-
-                    restart_service().await?;
-                    println!("Pigeons service restarted.");
-                    Ok(())
-                }
-                ServiceCmd::Status => {
-                    let state = service_run_state();
-                    let id = service_endpoint_id().await;
-                    // If the service manager cannot be asked, the ID file is the
-                    // next best sign of an installed service: the roost
-                    // publishes its ID on its first start.
-                    let installed = match state {
-                        ServiceRunState::Running | ServiceRunState::NotRunning => true,
-                        ServiceRunState::NotInstalled => false,
-                        ServiceRunState::Unknown => id.is_some(),
-                    };
-                    if installed {
-                        let state_label = match state {
-                            ServiceRunState::Running => "running",
-                            ServiceRunState::NotRunning => "not running",
-                            ServiceRunState::NotInstalled | ServiceRunState::Unknown => {
-                                "unknown state"
-                            }
-                        };
-                        println!("Service:       {state_label}");
-                        if state == ServiceRunState::NotRunning {
-                            println!("  Start it with: pigeons service restart");
-                        }
-                        println!();
-                        match id {
-                            Some(id) => {
-                                println!("  Roost ID: {id}");
-                                println!();
-                                println!("  Connect with:");
-                                println!("    pigeons add --id {id} --name my-roost");
-                            }
-                            None => println!("  Roost ID: not published yet"),
-                        }
-                    } else {
-                        println!("Service:       not installed");
-                    }
-                    Ok(())
-                }
-                ServiceCmd::Log => {
-                    service_log()?;
-                    Ok(())
-                }
+/// Runs a roost until the daemon should stop, as the service or in the foreground.
+async fn run_roost(args: RoostArgs, ctx: DaemonCtx, should_ask: bool) -> anyhow::Result<()> {
+    if should_ask && ctx.dirs().is_none() {
+        ask_about_telemetry_once().await;
+    }
+    let RoostArgs {
+        ssh_port,
+        ephemeral,
+        relay_url,
+    } = args;
+    let mut builder = if ephemeral {
+        Tunnel::builder_ephemeral().await?
+    } else {
+        Tunnel::builder_from_ssh_dir(home_ssh_dir()?).await?
+    };
+    builder.roost = Some(RoostConfig { ssh_port });
+    builder.relay_urls.extend(relay_url);
+    let tunnel = builder.build().await?;
+    tunnel
+        .clone()
+        .close_after(async move {
+            let id = tunnel.endpoint().id();
+            // An ephemeral roost is never the service, and publishing its
+            // throwaway ID would replace the service's.
+            if !ephemeral && let Err(err) = publish_endpoint_id(&ctx, id).await {
+                tracing::warn!("cannot publish the endpoint ID: {err:#}");
             }
+            println!("roost is running! id: {id}");
+            ctx.shutdown().cancelled().await;
+            Ok(())
+        })
+        .await
+}
+
+/// Runs a service command for the roost service.
+async fn run_service_command(op: DaemonCommand<ServiceInstallArgs>) -> anyhow::Result<()> {
+    let roost_args = op
+        .install_args()
+        .map(ServiceInstallArgs::roost_args)
+        .unwrap_or_default();
+    let service = roost_service(roost_args);
+    let hooks = RoostHooks {
+        runtime: Handle::current(),
+    };
+    // Calls to the service manager block, so the command runs on a blocking thread.
+    let outcome = task::spawn_blocking(move || op.run_with(&service, &hooks)).await??;
+    if outcome.exit_code() != 0 {
+        process::exit(outcome.exit_code());
+    }
+    Ok(())
+}
+
+/// The hooks of the roost service.
+///
+/// They add the roost ID to the status, carry the telemetry choice over to a
+/// system install, and remove what the service of pigeons 0.2 left.
+struct RoostHooks {
+    runtime: Handle,
+}
+
+impl Hooks for RoostHooks {
+    fn status_lines(&self, status: &Status) -> Vec<(String, String)> {
+        let dirs = status.paths.as_ref().map(|paths| &paths.dirs);
+        match dirs.and_then(service_endpoint_id) {
+            Some(id) => vec![
+                ("Roost ID".into(), id.to_string()),
+                (
+                    "Connect".into(),
+                    format!("pigeons add --id {id} --name my-roost"),
+                ),
+            ],
+            None => vec![("Roost ID".into(), "not published yet".into())],
+        }
+    }
+
+    // The new service reads its config once, at start.
+    fn before_apply(&self, plan: &Plan) {
+        if plan.scope() != Scope::System || plan.action() == Action::Uninstall {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        service::move_legacy_config();
+        self.runtime.block_on(report_service_telemetry());
+    }
+
+    fn after_apply(&self, plan: &Plan) {
+        if plan.scope() == Scope::System {
+            remove_legacy_files(plan);
         }
     }
 }
@@ -562,9 +533,8 @@ mod tests {
         assert!(!should_ask_about_telemetry(&Cmd::List));
         assert!(!should_ask_about_telemetry(&Cmd::Version));
         assert!(!should_ask_about_telemetry(&Cmd::Paths));
-        assert!(!should_ask_about_telemetry(&Cmd::Service {
-            op: ServiceCmd::Status
-        }));
+        let status = Cli::try_parse_from(["pigeons", "service", "status"]).unwrap();
+        assert!(!should_ask_about_telemetry(&status.cmd));
     }
 
     /// Regression: the ID is not validated until after the name is derived, so
