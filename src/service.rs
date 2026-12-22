@@ -8,8 +8,9 @@ use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
 
 use anyhow::Context as _;
 use iroh::EndpointId;
+use iroh_pigeons::NAME;
 #[cfg(target_os = "macos")]
-use iroh_pigeons::Config;
+use iroh_pigeons::{CONFIG_FILE, Config};
 #[cfg(windows)]
 use n0_daemon::Action;
 use n0_daemon::{Daemon, DaemonCtx, Dirs, Plan, Scope};
@@ -24,7 +25,7 @@ const LEGACY_DIR: &str = "/etc/pigeons";
 
 /// Returns the roost service, running `pigeons roost` followed by `args`.
 pub(crate) fn roost_service(args: impl IntoIterator<Item = String>) -> Daemon {
-    Daemon::new("pigeons")
+    Daemon::new(NAME)
         .label("computer.pigeons.daemon")
         .description(env!("CARGO_PKG_DESCRIPTION"))
         .version(env!("CARGO_PKG_VERSION"))
@@ -46,9 +47,7 @@ pub(crate) async fn publish_endpoint_id(ctx: &DaemonCtx, id: EndpointId) -> anyh
     let Some(dirs) = ctx.dirs() else {
         return Ok(());
     };
-    let dir = &dirs.data;
-    fs::create_dir_all(dir).await?;
-    let path = dir.join(ENDPOINT_ID_FILE);
+    let path = dirs.data.join(ENDPOINT_ID_FILE);
     fs::write(&path, id.to_string())
         .await
         .with_context(|| format!("cannot write {}", path.display()))?;
@@ -74,7 +73,7 @@ pub(crate) fn remove_legacy_files(_plan: &Plan) {
 /// pigeons 0.2 kept it in `/etc/pigeons` on macOS too.
 #[cfg(target_os = "macos")]
 pub(crate) fn move_legacy_config() {
-    let old = Path::new(LEGACY_DIR).join("config.toml");
+    let old = Path::new(LEGACY_DIR).join(CONFIG_FILE);
     if old.exists()
         && let Ok(new) = Config::system_config_path()
         && !new.exists()

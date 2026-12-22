@@ -1,5 +1,5 @@
 use std::{
-    env, io,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -10,6 +10,12 @@ use tokio::{
     fs::{self, File},
     io::AsyncWriteExt,
 };
+
+/// The name of the program, its service and its directories.
+pub const NAME: &str = "pigeons";
+
+/// The name of the config file in a config directory.
+pub const CONFIG_FILE: &str = "config.toml";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
@@ -112,20 +118,22 @@ impl Config {
 
     /// Path of the config in the config directory n0-daemon gives the service in `scope`.
     fn path_in(scope: Scope) -> Result<PathBuf> {
-        let dirs = Daemon::new("pigeons").dirs(scope)?;
-        Ok(dirs.config.join("config.toml"))
+        let dirs = Daemon::new(NAME).dirs(scope)?;
+        Ok(dirs.config.join(CONFIG_FILE))
     }
 
-    /// Path of the per-user config under `home`, for reading the config of a
-    /// user other than the one running. The environment of another account is
-    /// unknown, so this assumes the default user config directory.
+    /// Returns the path of the config of the user with home directory `home`.
+    ///
+    /// n0-daemon knows only the directories of the user running, so this
+    /// repeats its default. The environment of another user is unknown.
+    #[cfg(unix)]
     fn config_path_in(home: &Path) -> PathBuf {
-        let relative = match env::consts::OS {
-            "macos" => "Library/Application Support/pigeons/config.toml",
-            "windows" => "AppData/Roaming/pigeons/config.toml",
-            _ => ".config/pigeons/config.toml",
+        let config = if cfg!(target_os = "macos") {
+            "Library/Application Support"
+        } else {
+            ".config"
         };
-        home.join(relative)
+        home.join(config).join(NAME).join(CONFIG_FILE)
     }
 }
 
@@ -162,14 +170,18 @@ async fn publish_telemetry_choice_to(system_path: &Path, choice: Option<bool>) -
 /// `SUDO_USER` is the only pointer an elevated unix process has back to them.
 /// Windows elevation keeps the same account, so its own config is the right one.
 async fn installing_user_telemetry_choice() -> Option<bool> {
-    let path = match env::var("SUDO_USER") {
+    #[cfg(unix)]
+    let path = match std::env::var("SUDO_USER") {
         Ok(user) => config_path_for_user(&user)?,
         Err(_) => Config::config_path().ok()?,
     };
+    #[cfg(not(unix))]
+    let path = Config::config_path().ok()?;
 
     Config::load_from(&path).await.ok()?.telemetry_enabled
 }
 
+#[cfg(unix)]
 fn config_path_for_user(user: &str) -> Option<PathBuf> {
     let home = homedir::home(user).ok()??;
     Some(Config::config_path_in(&home))
@@ -248,7 +260,6 @@ mod tests {
         assert_eq!(dir_mode & 0o777, 0o755);
     }
 
-    // On Windows, homedir::home tears down COM under netwatch's WMI calls in parallel tests.
     #[cfg(unix)]
     #[test]
     fn config_path_for_user_lands_in_that_users_home() {
@@ -261,14 +272,15 @@ mod tests {
         assert!(path.ends_with("pigeons/config.toml"), "{path:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn config_path_in_a_home_matches_the_user_config_dir() {
         let path = Config::config_path_in(Path::new("/home/pigeon"));
 
-        let expected = match env::consts::OS {
-            "macos" => "/home/pigeon/Library/Application Support/pigeons/config.toml",
-            "windows" => "/home/pigeon/AppData/Roaming/pigeons/config.toml",
-            _ => "/home/pigeon/.config/pigeons/config.toml",
+        let expected = if cfg!(target_os = "macos") {
+            "/home/pigeon/Library/Application Support/pigeons/config.toml"
+        } else {
+            "/home/pigeon/.config/pigeons/config.toml"
         };
         assert_eq!(path, Path::new(expected));
     }

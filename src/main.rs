@@ -9,7 +9,7 @@ use std::{
 use clap::{ArgAction, Args, Parser, Subcommand};
 use iroh::{EndpointId, RelayUrl};
 use iroh_pigeons::{
-    Config, RoostConfig, Tunnel, add_tunnel_host, home_ssh_dir, list_tunnel_hosts,
+    Config, NAME, RoostConfig, Tunnel, add_tunnel_host, home_ssh_dir, list_tunnel_hosts,
     publish_telemetry_choice_for_service, remove_tunnel_host,
 };
 use n0_daemon::{Action, DaemonCommand, DaemonCtx, Hooks, Plan, Scope, Status};
@@ -44,7 +44,7 @@ fn default_route_name(id: &str) -> String {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "pigeons",
+    name = NAME,
     about = "carrier pigeons for your SSH connections. no IP addresses, no problem."
 )]
 pub struct Cli {
