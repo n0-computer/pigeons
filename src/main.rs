@@ -420,12 +420,8 @@ async fn run_service_command(op: DaemonCommand<ServiceInstallArgs>) -> anyhow::R
     let hooks = RoostHooks {
         runtime: Handle::current(),
     };
-    // Calls to the service manager block, so the command runs on a blocking thread.
     let outcome = task::spawn_blocking(move || op.run_with(&service, &hooks)).await??;
-    if outcome.exit_code() != 0 {
-        process::exit(outcome.exit_code());
-    }
-    Ok(())
+    process::exit(outcome.exit_code());
 }
 
 /// The hooks of the roost service.
