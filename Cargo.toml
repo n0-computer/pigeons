@@ -53,7 +53,7 @@ tempfile = "3.27"
 iroh-services = "2"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.1"
-n0-daemon = { git = "https://github.com/n0-computer/n0-daemon", rev = "8cc46f962ee90b81c1378fb9f650a4b73d9ccdca", features = ["clap"] }
+n0-daemon = { git = "https://github.com/n0-computer/n0-daemon", rev = "073470f0ee43e35985641a2c268b573e87ff97aa", features = ["clap"] }
 
 [build-dependencies]
 embed-manifest = "1.5.1"

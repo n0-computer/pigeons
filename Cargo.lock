@@ -2013,7 +2013,7 @@ dependencies = [
 [[package]]
 name = "n0-daemon"
 version = "0.1.0"
-source = "git+https://github.com/n0-computer/n0-daemon?rev=8cc46f962ee90b81c1378fb9f650a4b73d9ccdca#8cc46f962ee90b81c1378fb9f650a4b73d9ccdca"
+source = "git+https://github.com/n0-computer/n0-daemon?rev=073470f0ee43e35985641a2c268b573e87ff97aa#073470f0ee43e35985641a2c268b573e87ff97aa"
 dependencies = [
  "clap",
  "derive_more",
