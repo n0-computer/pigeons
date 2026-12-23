@@ -404,7 +404,7 @@ async fn run_roost(args: RoostArgs, ctx: DaemonCtx, should_ask: bool) -> anyhow:
                 tracing::warn!("cannot publish the endpoint ID: {err:#}");
             }
             println!("roost is running! id: {id}");
-            ctx.shutdown().cancelled().await;
+            ctx.shutdown_token().cancelled().await;
             Ok(())
         })
         .await

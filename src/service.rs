@@ -32,7 +32,7 @@ pub(crate) fn roost_service(args: impl IntoIterator<Item = String>) -> Daemon {
         .start_record(true)
         .env("RUST_LOG", "info")
         .default_scope(Scope::System)
-        .after("sshd")
+        .start_after("sshd")
         .windows_firewall(true)
         // Every service pigeons 0.2 and older installed passes --ssh-port. Remove
         // the marker a few releases after the switch to n0-daemon.
