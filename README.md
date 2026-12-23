@@ -115,11 +115,12 @@ prompt. If a user other than root can change `/usr/local/bin`, as with Homebrew
 on an Intel Mac, the install copies the binary to `/opt/pigeons/bin` instead. To
 update the service, run `service install` from the newer binary. An update over
 a pigeons session finishes after the session drops at the restart. An uninstall
-removes the binary only if an install copied it. A `pigeons` you put in place
-yourself, such as with the install script, stays.
+removes the binary only if `service install` copied it. A `pigeons` you put in
+place yourself, such as with the install script or the commands of `--manual`,
+stays.
 
 `service install --manual` prints the commands to run by hand, and changes
-nothing. `service definition --inplace` prints only the systemd unit or launchd
+nothing. `service definition --in-place` prints only the systemd unit or launchd
 property list, for your own setup. On Linux without systemd, run `pigeons
 roost` with the service manager you use.
 
