@@ -26,7 +26,7 @@ const LEGACY_DIR: &str = "/etc/pigeons";
 /// Returns the roost service, running `pigeons roost` followed by `args`.
 pub(crate) fn roost_service(args: impl IntoIterator<Item = String>) -> Daemon {
     Daemon::new(NAME)
-        .label("computer.pigeons.daemon")
+        .identifier("computer.pigeons.daemon")
         .description(env!("CARGO_PKG_DESCRIPTION"))
         .version(env!("CARGO_PKG_VERSION"))
         .start_record(true)
