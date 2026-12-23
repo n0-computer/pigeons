@@ -100,15 +100,47 @@ Then connect with standard ssh, from anywhere:
 
 ### Service Mode
 
-Install pigeons as a system service for always-on access. Supported on Linux
-(systemd), macOS (launchd), and Windows (SCM):
+Install pigeons as a service for always-on access, on Linux (systemd), macOS
+(launchd) and Windows. The install shows its plan and asks first. It copies the
+binary to `/usr/local/bin`, or `%ProgramFiles%\pigeons` on Windows, and starts
+the roost at boot. With `--user` the roost runs as your own account, from
+`~/.local/bin`, and needs no admin rights:
 
 ```bash
 > pigeons service install                   # default SSH port 22
-> pigeons service status                    # check if the service is running
-> pigeons service log                       # view service logs
+> pigeons service install --user            # as your own user, at login
+> pigeons service status                    # the roost's state and ID
+> pigeons service logs                      # view service logs
 > pigeons service uninstall                 # remove the service
 ```
+
+A system install asks for your password through sudo, or shows a Windows UAC
+prompt. If a user other than root can change `/usr/local/bin`, as with Homebrew
+on an Intel Mac, the install copies the binary to `/opt/pigeons/bin` instead. To
+update the service, run `service install` from the newer binary. An update over
+a pigeons session finishes after the session drops at the restart. An uninstall
+removes the binary only if `service install` copied it. A `pigeons` you put in
+place yourself, such as with the install script or the commands of `--manual`,
+stays.
+
+`service install --manual` prints the commands to run by hand, and changes
+nothing. `service definition --in-place` prints only the systemd unit or launchd
+property list, for your own setup. On Linux without systemd, run `pigeons
+roost` with the service manager you use.
+
+With Nix, the service runs pigeons from its profile, such as
+`~/.nix-profile/bin/pigeons`, and the install copies nothing. On NixOS, declare
+the system service in the configuration: `pigeons service definition --system`
+prints its unit.
+
+#### Upgrading from pigeons 0.2
+
+Run `pigeons service install` from the new binary, with the options the old
+service had, such as `--ssh-port`. The plan says if the options change. The
+install replaces the service of pigeons 0.2, keeps the roost's key and ID, and
+removes the files the old service left. On macOS, it moves the machine-wide
+config from `/etc/pigeons` to `/Library/Application Support/pigeons`. `pigeons
+service uninstall` removes an old service too.
 
 ### Rust Library
 
@@ -137,7 +169,8 @@ report travels over an iroh connection, so the sending endpoint ID is visible
 to the collector.
 
 The setting has two layers. Your own config wins, and any key it leaves unset
-falls back to a machine-wide config at `/etc/pigeons/config.toml`, or
+falls back to a machine-wide config at `/etc/pigeons/config.toml` on Linux,
+`/Library/Application Support/pigeons/config.toml` on macOS, or
 `C:\ProgramData\pigeons\config.toml` on Windows. Both paths are printed by
 `pigeons paths`.
 
@@ -171,10 +204,17 @@ machine-wide config yourself.
 # Service
 > pigeons service install                   # install as system service
 > pigeons service install --ssh-port 2222   # with custom SSH port
+> pigeons service install --user            # install as user service
+> pigeons service install --manual          # print the install commands, change nothing
+> pigeons service definition                # print the systemd unit or launchd plist
 > pigeons service status                    # check service status
-> pigeons service log                       # view service logs
+> pigeons service logs                      # view service logs
+> pigeons service start                     # start the service
+> pigeons service stop                      # stop the service
 > pigeons service restart                   # restart the running service
 > pigeons service uninstall                 # remove service
+> pigeons service uninstall --purge         # also remove its data, config and log
+> pigeons service uninstall --manual        # print the removal commands, change nothing
 
 # Misc
 > pigeons version                           # print the version number

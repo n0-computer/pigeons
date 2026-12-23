@@ -1,14 +1,23 @@
+#[cfg(unix)]
+use std::env;
 use std::{
-    env, io,
+    io,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context as _, Result};
+use n0_daemon::{Daemon, Scope};
 use serde::{Deserialize, Serialize};
 use tokio::{
     fs::{self, File},
     io::AsyncWriteExt,
 };
+
+/// The name of the program, its service and its directories.
+pub const NAME: &str = "pigeons";
+
+/// The name of the config file in a config directory.
+pub const CONFIG_FILE: &str = "config.toml";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
@@ -101,33 +110,18 @@ impl Config {
     }
 
     pub fn config_path() -> Result<PathBuf> {
-        let config_dir = dirs::config_dir()
-            .context("can't figure out config dir on this system")?
-            .join("pigeons");
-        Ok(config_dir.join("config.toml"))
+        Self::path_in(Scope::User)
     }
 
-    /// Path of the machine-wide config, alongside the endpoint ID the roost
-    /// publishes there.
+    /// Path of the machine-wide config.
     pub fn system_config_path() -> Result<PathBuf> {
-        let dir = match env::consts::OS {
-            "linux" | "macos" => Path::new("/etc/pigeons"),
-            "windows" => Path::new("C:\\ProgramData\\pigeons"),
-            other => anyhow::bail!("no machine-wide config location on {other}"),
-        };
-        Ok(dir.join("config.toml"))
+        Self::path_in(Scope::System)
     }
 
-    /// Path of the per-user config under `home`, for reading the config of a
-    /// user other than the one running. Assumes the default layout `dirs`
-    /// reports, which is all we can know about another account.
-    fn config_path_in(home: &Path) -> PathBuf {
-        let relative = match env::consts::OS {
-            "macos" => "Library/Application Support/pigeons/config.toml",
-            "windows" => "AppData/Roaming/pigeons/config.toml",
-            _ => ".config/pigeons/config.toml",
-        };
-        home.join(relative)
+    /// Path of the config in the config directory n0-daemon gives the service in `scope`.
+    fn path_in(scope: Scope) -> Result<PathBuf> {
+        let dirs = Daemon::new(NAME).dirs(scope)?;
+        Ok(dirs.config.join(CONFIG_FILE))
     }
 }
 
@@ -164,17 +158,22 @@ async fn publish_telemetry_choice_to(system_path: &Path, choice: Option<bool>) -
 /// `SUDO_USER` is the only pointer an elevated unix process has back to them.
 /// Windows elevation keeps the same account, so its own config is the right one.
 async fn installing_user_telemetry_choice() -> Option<bool> {
+    #[cfg(unix)]
     let path = match env::var("SUDO_USER") {
         Ok(user) => config_path_for_user(&user)?,
         Err(_) => Config::config_path().ok()?,
     };
+    #[cfg(not(unix))]
+    let path = Config::config_path().ok()?;
 
     Config::load_from(&path).await.ok()?.telemetry_enabled
 }
 
+#[cfg(unix)]
 fn config_path_for_user(user: &str) -> Option<PathBuf> {
     let home = homedir::home(user).ok()??;
-    Some(Config::config_path_in(&home))
+    let dirs = Daemon::new(NAME).user_dirs_in(&home).ok()?;
+    Some(dirs.config.join(CONFIG_FILE))
 }
 
 #[cfg(test)]
@@ -250,7 +249,6 @@ mod tests {
         assert_eq!(dir_mode & 0o777, 0o755);
     }
 
-    // On Windows, homedir::home tears down COM under netwatch's WMI calls in parallel tests.
     #[cfg(unix)]
     #[test]
     fn config_path_for_user_lands_in_that_users_home() {
@@ -261,18 +259,6 @@ mod tests {
         let home = homedir::my_home().unwrap().unwrap();
         assert!(path.starts_with(&home), "{path:?} is not under {home:?}");
         assert!(path.ends_with("pigeons/config.toml"), "{path:?}");
-    }
-
-    #[test]
-    fn config_path_in_a_home_matches_the_platform_layout() {
-        let path = Config::config_path_in(Path::new("/home/pigeon"));
-
-        let expected = match env::consts::OS {
-            "macos" => "/home/pigeon/Library/Application Support/pigeons/config.toml",
-            "windows" => "/home/pigeon/AppData/Roaming/pigeons/config.toml",
-            _ => "/home/pigeon/.config/pigeons/config.toml",
-        };
-        assert_eq!(path, Path::new(expected));
     }
 
     #[tokio::test]
